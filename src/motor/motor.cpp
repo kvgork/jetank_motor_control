@@ -32,14 +32,10 @@ Motor::Motor(rclcpp::Logger logger, int motor_num, double alpha, double beta)
     pwm_pin = 8;
     fwd_pin = 9;
     rev_pin = 10;
-    fwd_ch = 0;
-    rev_ch = 1;
   } else {
     pwm_pin = 13;
     fwd_pin = 12;
     rev_pin = 11;
-    fwd_ch = 3;
-    rev_ch = 2;
   }
 
 
@@ -49,6 +45,13 @@ Motor::Motor(rclcpp::Logger logger, int motor_num, double alpha, double beta)
     }
     resetPCA9685();
     setPWMFreq(1600);
+    // Channels 0-3 are not wired (B10); earlier versions drove them. Clear
+    // them once here (each motor clears its own former pair, so every channel
+    // is cleared exactly once) in case a previous run left them non-zero.
+    const int legacy_a = (motor_num_ == 0) ? 0 : 3;
+    const int legacy_b = (motor_num_ == 0) ? 1 : 2;
+    setPWM(legacy_a, 0, 4096);
+    setPWM(legacy_b, 0, 4096);
     RCLCPP_INFO(logger_, "Motor %d initialized successfully", motor_num_);
   } catch (const std::runtime_error & e) {
     RCLCPP_ERROR(logger_, "Motor %d initializing error: %s", motor_num_, e.what());
@@ -88,13 +91,9 @@ void Motor::setState(int value, int speed)
   if (value > 0) {
     setPin(fwd_pin, 1);
     setPin(rev_pin, 0);
-    setPWM(fwd_ch, 0, speed * 16);
-    setPWM(rev_ch, 0, 0);
   } else if (value < 0) {
     setPin(fwd_pin, 0);
     setPin(rev_pin, 1);
-    setPWM(rev_ch, 0, speed * 16);
-    setPWM(fwd_ch, 0, 0);
   } else {
     setPin(fwd_pin, 0);
     setPin(rev_pin, 0);
@@ -107,7 +106,7 @@ void Motor::stop()
   setPin(fwd_pin, 0);
   setPin(rev_pin, 0);
   // Force the PWM channel fully off (LEDn_OFF_H bit 4 = full-off), in addition
-  // to clearing the direction channels.
+  // to clearing the direction pins.
   setPWM(pwm_pin, 0, 4096);
 }
 

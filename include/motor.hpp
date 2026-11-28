@@ -21,7 +21,7 @@ public:
 
 private:
   rclcpp::Logger logger_;
-  int motor_num_, pwm_pin, fwd_pin, rev_pin, fwd_ch, rev_ch;
+  int motor_num_, pwm_pin, fwd_pin, rev_pin;
   double alpha_, beta_;
   int i2c_fd_;
   // True once the PCA9685 MODE1 AI (auto-increment, 0x20) bit is verified set;
