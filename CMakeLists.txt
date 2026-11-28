@@ -91,6 +91,9 @@ if(BUILD_TESTING)
   target_include_directories(test_motor_header PRIVATE include)
   ament_target_dependencies(test_motor_header rclcpp)
   target_link_libraries(test_motor_header jetank_motor_lib)
+
+  ament_add_gtest(test_cmd_sanitize test/test_cmd_sanitize.cpp)
+  target_include_directories(test_cmd_sanitize PRIVATE include)
 endif()
 
 ament_package()

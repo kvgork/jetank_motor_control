@@ -100,6 +100,9 @@ void Motor::stop()
 {
   setPin(fwd_pin, 0);
   setPin(rev_pin, 0);
+  // Force the PWM channel fully off (LEDn_OFF_H bit 4 = full-off), in addition
+  // to clearing the direction channels.
+  setPWM(pwm_pin, 0, 4096);
 }
 
 bool Motor::openI2C()

@@ -10,6 +10,7 @@
 #include <chrono>
 #include <sstream>
 #include "motor.hpp"
+#include "jetank_motor_control/cmd_sanitize.hpp"
 
 class RobotController : public rclcpp::Node
 {
@@ -104,13 +105,32 @@ public:
     RCLCPP_INFO(this->get_logger(), "Robot controller shutting down");
   }
 
+  // Drive all outputs off. Called from main() after spin() returns (the
+  // on_shutdown lambda must not capture the node, so the destructor may not
+  // run before the process exits).
+  void stopOutputs()
+  {
+    stop();
+  }
+
 private:
   void cmdVelCallback(const geometry_msgs::msg::Twist::SharedPtr msg)
   {
+    const auto cmd = jetank_motor_control::sanitize_cmd(msg->linear.x, msg->angular.z);
+    if (!cmd.valid) {
+      // Non-finite command: stop the motors, do NOT refresh the watchdog.
+      stop();
+      RCLCPP_WARN_THROTTLE(
+        this->get_logger(), *this->get_clock(), 2000,
+        "Non-finite cmd_vel (linear.x=%f, angular.z=%f) rejected, motors stopped",
+        msg->linear.x, msg->angular.z);
+      return;
+    }
+
     last_cmd_time_ = this->get_clock()->now();
 
-    double lin_vel = msg->linear.x;
-    double ang_vel = msg->angular.z;
+    double lin_vel = cmd.linear;
+    double ang_vel = cmd.angular;
 
     lin_vel = std::max(-max_linear_velocity_, std::min(max_linear_velocity_, lin_vel));
     ang_vel = std::max(-max_angular_velocity_, std::min(max_angular_velocity_, ang_vel));
@@ -257,12 +277,18 @@ int main(int argc, char * argv[])
   try {
     auto node = std::make_shared<RobotController>();
 
+    // Capture only the logger: capturing the node shared_ptr keeps it alive
+    // past main() so its destructor (and stop()) never ran.
+    auto logger = node->get_logger();
     rclcpp::on_shutdown(
-      [node]() {
-        RCLCPP_INFO(node->get_logger(), "Shutting down JetTank robot controller...");
+      [logger]() {
+        RCLCPP_INFO(logger, "Shutting down JetTank robot controller...");
       });
 
     rclcpp::spin(node);
+
+    // Context is shut down but the node (and its open I2C) is still alive.
+    node->stopOutputs();
   } catch (const std::exception & e) {
     RCLCPP_ERROR(rclcpp::get_logger("robot_controller"), "Exception: %s", e.what());
     return 1;
