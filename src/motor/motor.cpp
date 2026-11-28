@@ -78,6 +78,12 @@ void Motor::setValue(double value)
 void Motor::setState(int value, int speed)
 {
 
+  if (value == 0) {
+    // Zero command == stopped: same full-off route as stop(), so the PWM
+    // channel is never left at a stale duty.
+    stop();
+    return;
+  }
   setPWM(pwm_pin, 0, speed * 16);
   if (value > 0) {
     setPin(fwd_pin, 1);
