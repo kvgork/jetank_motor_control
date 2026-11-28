@@ -15,14 +15,20 @@
 //       max_duty * max_linear, and with max_duty = 1 it is today's scaling).
 //   (2) Mode: pure SPIN when |v| < 0.02 m/s and |w| > 0, else DRIVE.  Decided
 //       on the clamped twist (before desaturation, which scales v and w alike).
+//       Deliberate refinement: SPIN additionally requires the two wheel speeds
+//       to have opposite signs (or one to be exactly zero).  With |v| just
+//       under 0.02 and a small w both wheels still turn the same way, which is
+//       a drive; without this the mode (and so the intercept used) would flap
+//       at |v| = 0.02 although the tracks never reverse relative to each other.
 //   (3) Floor: a wheel speed below min_wheel_speed_{straight,spin} of the
 //       mode -> duty 0 for that track (default floor 0 = never).
 //   (4) Forward map per track: sign * (i + (1 - i) * |v_wheel| / max_linear),
 //       i = duty_intercept_{straight,spin}.  A zero wheel speed -> duty 0,
 //       always, whatever alpha is.  max_linear is the straight-line speed at
 //       100 % duty (extrapolated); max_duty caps what is used.
-//   (5) Trim: x left_alpha / right_alpha per side.  beta does not exist here
-//       (the node ignores it with one warning).
+//   (5) Trim: x left_alpha / right_alpha per side, then |duty| is capped at
+//       max_duty again (alpha > 1 must not exceed it).  beta does not exist
+//       here (the node ignores it with one warning).
 //   (6) Quantisation: byte = int(255 * duty), PWM count = byte * 16 of 4096.
 //
 // The breakaway kick wrapper is NOT part of this header (it needs time/state);
@@ -110,7 +116,8 @@ inline double clamp_intercept(double i)
 }
 
 // Point (4) for one wheel speed (signed); 0 -> 0.
-inline double forward_duty(double v, double max_linear, double intercept, double alpha)
+inline double forward_duty(
+  double v, double max_linear, double intercept, double alpha, double max_duty)
 {
   if (v == 0.0 || !(max_linear > 0.0)) {
     return 0.0;
@@ -120,7 +127,9 @@ inline double forward_duty(double v, double max_linear, double intercept, double
   duty = std::min(duty, 1.0);
   duty = (v > 0.0) ? duty : -duty;
   duty *= alpha;
-  duty = std::max(-1.0, std::min(1.0, duty));
+  // Cap after the trim: alpha > 1 must not push |duty| past max_duty (nor 1).
+  const double cap = std::max(0.0, std::min(1.0, max_duty));
+  duty = std::max(-cap, std::min(cap, duty));
   return std::isfinite(duty) ? duty : 0.0;
 }
 }  // namespace detail
@@ -131,7 +140,10 @@ inline DutyCommand map_twist(double linear_x, double angular_z, const DutyMapPar
 
   // (0) sanitise
   const SanitizedCmd cmd = sanitize_cmd(linear_x, angular_z);
-  if (!cmd.valid || !(p.max_linear_velocity > 0.0) || !(p.max_angular_velocity > 0.0)) {
+  if (!cmd.valid || !std::isfinite(p.track_width) || !std::isfinite(p.max_linear_velocity) ||
+    !std::isfinite(p.max_angular_velocity) || !(p.max_linear_velocity > 0.0) ||
+    !(p.max_angular_velocity > 0.0))
+  {
     return out;  // valid = false, everything 0
   }
   out.valid = true;
@@ -144,13 +156,16 @@ inline DutyCommand map_twist(double linear_x, double angular_z, const DutyMapPar
   double right = lin + (ang * p.track_width / 2.0);
 
   // (2) mode (needed for the intercept used by the desaturation cap)
-  out.mode = (std::fabs(lin) < kSpinLinearThreshold && ang != 0.0) ?
+  const bool opposite = (left<0.0 && right>0.0) || (left > 0.0 && right < 0.0) ||
+    left == 0.0 || right == 0.0;
+  out.mode = (std::fabs(lin) < kSpinLinearThreshold && ang != 0.0 && opposite) ?
     DriveMode::kSpin : DriveMode::kDrive;
   const bool spin = out.mode == DriveMode::kSpin;
   const double i = detail::clamp_intercept(spin ? p.intercept_spin : p.intercept_straight);
 
   // (1) proportional desaturation to the wheel speed of max_duty
-  double max_duty = std::isfinite(p.max_duty) ? std::min(1.0, p.max_duty) : 1.0;
+  // Fail safe: a non-finite max_duty means no motion (the node rejects it too).
+  double max_duty = std::isfinite(p.max_duty) ? std::min(1.0, p.max_duty) : 0.0;
   max_duty = std::max(0.0, max_duty);
   const double cap = p.max_linear_velocity * std::max(0.0, (max_duty - i) / (1.0 - i));
   double out_lin = lin;
@@ -181,8 +196,8 @@ inline DutyCommand map_twist(double linear_x, double angular_z, const DutyMapPar
   out.right_speed = right;
 
   // (4) + (5)
-  out.left_duty = detail::forward_duty(left, p.max_linear_velocity, i, p.left_alpha);
-  out.right_duty = detail::forward_duty(right, p.max_linear_velocity, i, p.right_alpha);
+  out.left_duty = detail::forward_duty(left, p.max_linear_velocity, i, p.left_alpha, max_duty);
+  out.right_duty = detail::forward_duty(right, p.max_linear_velocity, i, p.right_alpha, max_duty);
   return out;
 }
 

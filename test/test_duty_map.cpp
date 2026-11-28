@@ -123,6 +123,20 @@ TEST(DutyMap, ModeSwitch)
   EXPECT_EQ(map_twist(0.3, 0.0, defaults()).mode, DriveMode::kDrive);
 }
 
+TEST(DutyMap, ModeRequiresOppositeWheelSigns)
+{
+  // Both wheels forward (0.019 - 0.0055 > 0): a drive, not a spin
+  const auto drive = map_twist(0.019, 0.1, defaults());
+  EXPECT_EQ(drive.mode, DriveMode::kDrive);
+  const auto spin = map_twist(0.0, 1.0, defaults());
+  EXPECT_EQ(spin.mode, DriveMode::kSpin);
+  // One wheel exactly zero while w != 0 counts as spin: v = w * track / 2
+  auto p = defaults();
+  p.track_width = 0.2;
+  const auto pivot = map_twist(0.01, 0.1, p);  // left = 0.01 - 0.01 = 0
+  EXPECT_EQ(pivot.mode, DriveMode::kSpin);
+}
+
 TEST(DutyMap, ModeSelectsIntercept)
 {
   auto p = defaults();
@@ -230,6 +244,31 @@ TEST(DutyMap, TrimNeverExceedsOne)
   p.left_alpha = 1.5;
   const auto c = map_twist(1.0, 0.0, p);
   EXPECT_DOUBLE_EQ(c.left_duty, 1.0);
+}
+
+TEST(DutyMap, AlphaAboveOneNeverExceedsMaxDuty)
+{
+  auto p = defaults();
+  p.max_duty = 0.5;
+  p.left_alpha = 1.2;
+  p.right_alpha = 1.2;
+  for (double lin : {0.1, 0.4, 0.5, 1.0}) {
+    for (double ang : {0.0, 1.0, -2.0}) {
+      const auto c = map_twist(lin, ang, p);
+      EXPECT_LE(std::fabs(c.left_duty), 0.5) << lin << " " << ang;
+      EXPECT_LE(std::fabs(c.right_duty), 0.5) << lin << " " << ang;
+    }
+  }
+  EXPECT_DOUBLE_EQ(map_twist(1.0, 0.0, p).left_duty, 0.5);
+}
+
+TEST(DutyMap, NonFiniteMaxDutyMeansNoMotion)
+{
+  auto p = defaults();
+  p.max_duty = kNaN;
+  const auto c = map_twist(0.5, 0.0, p);
+  EXPECT_EQ(c.left_duty, 0.0);
+  EXPECT_EQ(c.right_duty, 0.0);
 }
 
 // ---- (6) quantisation -------------------------------------------------------

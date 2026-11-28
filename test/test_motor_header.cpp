@@ -40,14 +40,18 @@ TEST(MotorHeader, ConstructorSignatureStable)
     (std::is_constructible<Motor, rclcpp::Logger, int, double, double>::value));
 }
 
-// setValue / stop are the public control surface; their member-pointer types
-// must keep their signatures (void(double) and void()).
+// setValue / setDuty / stop are the public control surface; their member-pointer
+// types must keep their signatures. setDuty / stop report I2C write success.
 TEST(MotorHeader, PublicControlSurfaceStable)
 {
   void (Motor::* set_value)(double) = &Motor::setValue;
-  void (Motor::* stop)() = &Motor::stop;
+  bool (Motor::* set_duty)(double) = &Motor::setDuty;
+  bool (Motor::* stop)() = &Motor::stop;
+  bool (Motor::* ok)() const = &Motor::ok;
   EXPECT_NE(set_value, nullptr);
+  EXPECT_NE(set_duty, nullptr);
   EXPECT_NE(stop, nullptr);
+  EXPECT_NE(ok, nullptr);
 }
 
 int main(int argc, char ** argv)

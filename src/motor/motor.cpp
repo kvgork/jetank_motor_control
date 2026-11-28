@@ -45,6 +45,13 @@ Motor::Motor(
     if (!openI2C()) {
       throw std::runtime_error("Failed to open I2C connection");
     }
+    ok_ = true;
+    // Put this motor's own outputs in a known safe state before anything else
+    // (a previous run may have left PWM/direction pins high).
+    setPWM(pwm_pin, 0, 4096);
+    setPin(fwd_pin, 0);
+    setPin(rev_pin, 0);
+    dir_ = 0;
     resetPCA9685();
     setPWMFreq(static_cast<double>(pwm_frequency));
     // Channels 0-3 are not wired (B10); earlier versions drove them. Clear
@@ -54,8 +61,11 @@ Motor::Motor(
     const int legacy_b = (motor_num_ == 0) ? 1 : 2;
     setPWM(legacy_a, 0, 4096);
     setPWM(legacy_b, 0, 4096);
-    RCLCPP_INFO(logger_, "Motor %d initialized successfully", motor_num_);
+    if (ok_) {
+      RCLCPP_INFO(logger_, "Motor %d initialized successfully", motor_num_);
+    }
   } catch (const std::runtime_error & e) {
+    ok_ = false;
     RCLCPP_ERROR(logger_, "Motor %d initializing error: %s", motor_num_, e.what());
   }
 }
@@ -74,6 +84,7 @@ void Motor::setValue(double value)
     int speed = std::min(std::max(std::abs(mapped_value), 0), 255);
 
     setState(mapped_value, speed);
+    dir_ = kDirUnknown;  // legacy path does not track the direction
     RCLCPP_DEBUG(logger_, "Motor %d value setting, value = %f", motor_num_, value);
   } catch (...) {
     RCLCPP_WARN(logger_, "Motor %d value setting failed", motor_num_);
@@ -103,31 +114,38 @@ void Motor::setState(int value, int speed)
 
 }
 
-void Motor::setDuty(double duty)
+bool Motor::setDuty(double duty)
 {
   using namespace jetank_motor_control;
   const int byte = duty_to_byte(duty);
   if (byte == 0) {
-    stop();  // zero -> PWM full-off, direction pins low
-    return;
+    return stop();  // zero -> PWM full-off, direction pins low
   }
-  setPWM(pwm_pin, 0, byte_to_pwm_count(byte));
-  if (duty > 0.0) {
-    setPin(fwd_pin, 1);
-    setPin(rev_pin, 0);
-  } else {
-    setPin(fwd_pin, 0);
-    setPin(rev_pin, 1);
+  const int want = (duty > 0.0) ? 1 : -1;
+  if (want != dir_) {
+    // Direction change (or unknown / from rest): never let both pins be high and
+    // never drive the new duty before the pins have switched. Abort on the first
+    // failure; dir_ stays unknown so the next call redoes the whole sequence.
+    dir_ = kDirUnknown;
+    const int off_pin = (want > 0) ? rev_pin : fwd_pin;
+    const int on_pin = (want > 0) ? fwd_pin : rev_pin;
+    if (!setPWM(pwm_pin, 0, 4096) || !setPin(off_pin, 0) || !setPin(on_pin, 1)) {
+      return false;
+    }
+    dir_ = want;
   }
+  return setPWM(pwm_pin, 0, byte_to_pwm_count(byte));
 }
 
-void Motor::stop()
+bool Motor::stop()
 {
-  setPin(fwd_pin, 0);
-  setPin(rev_pin, 0);
+  bool ok = setPin(fwd_pin, 0);
+  ok = setPin(rev_pin, 0) && ok;
   // Force the PWM channel fully off (LEDn_OFF_H bit 4 = full-off), in addition
   // to clearing the direction pins.
-  setPWM(pwm_pin, 0, 4096);
+  ok = setPWM(pwm_pin, 0, 4096) && ok;
+  dir_ = ok ? 0 : kDirUnknown;
+  return ok;
 }
 
 bool Motor::openI2C()
@@ -245,8 +263,15 @@ void Motor::setPWMFreq(double freq)
     logger_, "PCA9685 PWM frequency: requested %.1f Hz%s, prescale %d, actual %.1f Hz",
     ps.requested_hz, ps.clamped ? " (clamped to 24-1526 Hz)" : "", ps.prescale, ps.actual_hz);
 
-  uint8_t oldmode;
-  readRegister(MODE1, oldmode);
+  uint8_t oldmode = 0;
+  if (!readRegister(MODE1, oldmode)) {
+    // Do not write MODE1 / PRESCALE blind: oldmode would be garbage.
+    RCLCPP_ERROR(
+      logger_, "Motor %d: cannot read PCA9685 MODE1; PWM frequency not configured, "
+      "motor disabled", motor_num_);
+    ok_ = false;
+    return;
+  }
   uint8_t newmode = (oldmode & 0x7F) | 0x10;
 
   writeRegister(MODE1, newmode);
@@ -256,8 +281,11 @@ void Motor::setPWMFreq(double freq)
   writeRegister(MODE1, oldmode | 0x80);
 }
 
-void Motor::setPWM(int channel, int on, int off)
+bool Motor::setPWM(int channel, int on, int off)
 {
+  if (i2c_fd_ < 0) {
+    return false;  // bus never opened; ok() already reports it
+  }
   uint8_t reg = LED0_ON_L + 4 * channel;
   if (auto_increment_) {
     // MODE1 AI is enabled: write LEDn_ON_L..LEDn_OFF_H as one 5-byte transfer.
@@ -267,39 +295,35 @@ void Motor::setPWM(int channel, int on, int off)
       static_cast<uint8_t>(off & 0xFF),
       static_cast<uint8_t>((off >> 8) & 0xFF)};
     if (writeRegisters(reg, data, sizeof(data))) {
-      return;
+      return true;
     }
     // Burst failed; fall through to single-register writes.
   }
-  writeRegister(reg, on & 0xFF);
-  writeRegister(reg + 1, on >> 8);
-  writeRegister(reg + 2, off & 0xFF);
-  writeRegister(reg + 3, off >> 8);
+  bool ok = writeRegister(reg, on & 0xFF);
+  ok = writeRegister(reg + 1, on >> 8) && ok;
+  ok = writeRegister(reg + 2, off & 0xFF) && ok;
+  ok = writeRegister(reg + 3, off >> 8) && ok;
+  return ok;
 }
 
-void Motor::setPin(int pin, int value)
+bool Motor::setPin(int pin, int value)
 {
   // Validate pin number
   if (pin < 0 || pin > 15) {
     RCLCPP_ERROR(logger_, "Invalid pin number: %d. Pin must be between 0 and 15", pin);
-    return;
+    return false;
   }
 
   // Validate value parameter
   if (value != 0 && value != 1) {
     RCLCPP_ERROR(logger_, "Invalid value: %d. Value must be 0 or 1", value);
-    return;
+    return false;
   }
 
-  try {
-    if (value == 0) {
-      setPWM(pin, 0, 4096);
-      RCLCPP_DEBUG(logger_, "Set pin %d to LOW (0)", pin);
-    } else if (value == 1) {
-      setPWM(pin, 4096, 0);
-      RCLCPP_DEBUG(logger_, "Set pin %d to HIGH (1)", pin);
-    }
-  } catch (const std::exception & e) {
-    RCLCPP_ERROR(logger_, "Failed to set PWM on pin %d: %s", pin, e.what());
+  if (value == 0) {
+    RCLCPP_DEBUG(logger_, "Set pin %d to LOW (0)", pin);
+    return setPWM(pin, 0, 4096);
   }
+  RCLCPP_DEBUG(logger_, "Set pin %d to HIGH (1)", pin);
+  return setPWM(pin, 4096, 0);
 }

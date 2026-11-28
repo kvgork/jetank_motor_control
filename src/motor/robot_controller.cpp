@@ -25,6 +25,8 @@ constexpr auto kTick = std::chrono::milliseconds(20);       // 50 Hz control tic
 constexpr auto kWatchdog = std::chrono::milliseconds(1000);  // stop after this long without cmd
 constexpr auto kRekickLockout = std::chrono::milliseconds(500);
 constexpr auto kRefresh = std::chrono::milliseconds(1000);   // re-write unchanged outputs
+constexpr int64_t kMaxBreakawayMs = 1000;
+constexpr int kWriteFailLogThreshold = 5;                    // consecutive failures before ERROR
 constexpr int kReportEveryTicks = 5;                         // applied_duty at 10 Hz when idle
 }  // namespace
 
@@ -91,20 +93,48 @@ public:
     map_.min_wheel_speed_spin = this->get_parameter("min_wheel_speed_spin").as_double();
     breakaway_duty_straight_ = this->get_parameter("breakaway_duty_straight").as_double();
     breakaway_duty_spin_ = this->get_parameter("breakaway_duty_spin").as_double();
-    breakaway_ms_ = std::max<int64_t>(0, this->get_parameter("breakaway_ms").as_int());
-    const int pwm_frequency = static_cast<int>(this->get_parameter("pwm_frequency").as_int());
+    breakaway_ms_ = this->get_parameter("breakaway_ms").as_int();
+    if (breakaway_ms_ < 0 || breakaway_ms_ > kMaxBreakawayMs) {
+      const int64_t clamped = std::max<int64_t>(
+        0,
+        std::min<int64_t>(kMaxBreakawayMs, breakaway_ms_));
+      RCLCPP_WARN(
+        this->get_logger(), "breakaway_ms=%ld out of range [0, %ld], using %ld",
+        static_cast<long>(breakaway_ms_), static_cast<long>(kMaxBreakawayMs),
+        static_cast<long>(clamped));
+      breakaway_ms_ = clamped;
+    }
+    // Clamp as int64 before narrowing; the PCA9685 range clamp (24-1526 Hz) and its
+    // warning live in pwm_prescale() / Motor.
+    const int pwm_frequency = static_cast<int>(
+      std::max<int64_t>(
+        0,
+        std::min<int64_t>(100000, this->get_parameter("pwm_frequency").as_int())));
     validateParams();
 
     publish_odom_ = this->get_parameter("publish_odom").as_bool();
     odom_frame_ = this->get_parameter("odom_frame").as_string();
     base_frame_ = this->get_parameter("base_frame").as_string();
     double odom_rate = this->get_parameter("odom_rate").as_double();
+    if (!std::isfinite(odom_rate) || odom_rate < 1.0 || odom_rate > 200.0) {
+      odom_rate = bad("odom_rate (must be finite, 1-200)", odom_rate, 30.0);
+    }
 
     // Alpha trim is applied by the duty map, so the Motors get the identity
     // (their own alpha/beta only matter for the legacy setValue()).
     left_motor_ = std::make_unique<Motor>(this->get_logger(), left_motor, 1.0, 0.0, pwm_frequency);
     right_motor_ = std::make_unique<Motor>(
       this->get_logger(), right_motor, 1.0, 0.0, pwm_frequency);
+
+    motors_ok_ = left_motor_->ok() && right_motor_->ok();
+    if (!motors_ok_) {
+      RCLCPP_ERROR(
+        this->get_logger(),
+        "Motor driver not available (left ok=%d, right ok=%d): I2C bus missing or PCA9685 "
+        "not configurable. Motors will NOT be driven, applied_duty stays 0 and odometry "
+        "does not move. Fix the bus and restart the node.",
+        left_motor_->ok() ? 1 : 0, right_motor_->ok() ? 1 : 0);
+    }
 
     stop();
 
@@ -130,14 +160,11 @@ public:
     control_timer_ = this->create_wall_timer(
       kTick, std::bind(&RobotController::controlTick, this));
 
-    last_odom_time_ = this->get_clock()->now();
+    last_odom_steady_ = SteadyClock::now();
 
     if (publish_odom_) {
       odom_publisher_ = this->create_publisher<nav_msgs::msg::Odometry>("/odom", 10);
       tf_broadcaster_ = std::make_unique<tf2_ros::TransformBroadcaster>(*this);
-      if (odom_rate <= 0.0) {
-        odom_rate = 30.0;
-      }
       const auto odom_period =
         std::chrono::milliseconds(static_cast<int>(1000.0 / odom_rate));
       odom_timer_ = this->create_wall_timer(
@@ -177,6 +204,7 @@ private:
     bool written = false;
     int last_signed_byte = 0;     // what was last written (sign * byte)
     SteadyTime last_write{};
+    int write_failures = 0;       // consecutive failed writes
   };
 
   double bad(const char * name, double v, double fallback)
@@ -187,17 +215,25 @@ private:
 
   void validateParams()
   {
-    if (!(map_.track_width > 0.0)) {
+    if (!(std::isfinite(map_.track_width) && map_.track_width > 0.0)) {
       map_.track_width = bad("track_width", map_.track_width, 0.11);
     }
-    if (!(map_.max_linear_velocity > 0.0)) {
+    if (!(std::isfinite(map_.max_linear_velocity) && map_.max_linear_velocity > 0.0)) {
       map_.max_linear_velocity = bad("max_linear_velocity", map_.max_linear_velocity, 1.0);
     }
-    if (!(map_.max_angular_velocity > 0.0)) {
+    if (!(std::isfinite(map_.max_angular_velocity) && map_.max_angular_velocity > 0.0)) {
       map_.max_angular_velocity = bad("max_angular_velocity", map_.max_angular_velocity, 2.0);
     }
-    if (!(map_.max_duty > 0.0 && map_.max_duty <= 1.0)) {
-      map_.max_duty = bad("max_duty", map_.max_duty, 1.0);
+    // max_duty fails SAFE: an unusable value must never fall back to full power.
+    if (!std::isfinite(map_.max_duty) || map_.max_duty <= 0.0) {
+      RCLCPP_ERROR(
+        this->get_logger(),
+        "Invalid max_duty=%g (must be finite and > 0): using 0.0, the robot will NOT move "
+        "until max_duty is fixed", map_.max_duty);
+      map_.max_duty = 0.0;
+    } else if (map_.max_duty > 1.0) {
+      RCLCPP_WARN(this->get_logger(), "max_duty=%g > 1, using 1.0", map_.max_duty);
+      map_.max_duty = 1.0;
     }
     for (double * a : {&map_.left_alpha, &map_.right_alpha}) {
       if (!std::isfinite(*a) || *a < 0.0) {
@@ -207,6 +243,20 @@ private:
     for (double * i : {&map_.intercept_straight, &map_.intercept_spin}) {
       if (!std::isfinite(*i) || *i < 0.0 || *i >= 1.0) {
         *i = bad("duty_intercept_*", *i, 0.0);
+      }
+    }
+    if (map_.max_duty > 0.0) {
+      if (map_.intercept_straight > 0.0 && map_.intercept_straight >= map_.max_duty) {
+        RCLCPP_WARN(
+          this->get_logger(),
+          "duty_intercept_straight=%g >= max_duty=%g: driving can never move",
+          map_.intercept_straight, map_.max_duty);
+      }
+      if (map_.intercept_spin > 0.0 && map_.intercept_spin >= map_.max_duty) {
+        RCLCPP_WARN(
+          this->get_logger(),
+          "duty_intercept_spin=%g >= max_duty=%g: spinning in place can never move",
+          map_.intercept_spin, map_.max_duty);
       }
     }
     for (double * m : {&map_.min_wheel_speed_straight, &map_.min_wheel_speed_spin}) {
@@ -279,15 +329,26 @@ private:
     return sign * mag;
   }
 
-  void writeTrack(Motor & motor, Track & t, double duty, SteadyTime now)
+  void writeTrack(const char * name, Motor & motor, Track & t, double duty, SteadyTime now)
   {
     using namespace jetank_motor_control;
     const int sb = duty_sign(duty) * duty_to_byte(duty);
     if (!t.written || sb != t.last_signed_byte || now - t.last_write >= kRefresh) {
-      motor.setDuty(duty);
-      t.written = true;
-      t.last_signed_byte = sb;
-      t.last_write = now;
+      if (motor.setDuty(duty)) {
+        t.written = true;
+        t.last_signed_byte = sb;
+        t.last_write = now;
+        t.write_failures = 0;
+      } else {
+        // Do not record the byte: force a retry on the next 20 ms tick.
+        t.written = false;
+        if (++t.write_failures > kWriteFailLogThreshold) {
+          RCLCPP_ERROR_THROTTLE(
+            this->get_logger(), *this->get_clock(), 2000,
+            "%s track: %d consecutive I2C write failures, motor state unknown",
+            name, t.write_failures);
+        }
+      }
     }
   }
 
@@ -295,6 +356,22 @@ private:
   {
     using namespace jetank_motor_control;
     const SteadyTime now = SteadyClock::now();
+
+    if (!motors_ok_) {
+      // No usable driver: write nothing, report zeros, hold odometry still.
+      cur_lin_vel_ = 0.0;
+      cur_ang_vel_ = 0.0;
+      last_left_value_ = 0.0;
+      last_right_value_ = 0.0;
+      const float zeros[4] = {0.f, 0.f, 0.f, 0.f};
+      if (++ticks_since_report_ >= kReportEveryTicks) {
+        std_msgs::msg::Float32MultiArray m;
+        m.data.assign(zeros, zeros + 4);
+        applied_duty_publisher_->publish(m);
+        ticks_since_report_ = 0;
+      }
+      return;
+    }
 
     // Watchdog on the steady clock: stop = 1.0 s + at most one tick after the
     // last valid command.
@@ -313,8 +390,8 @@ private:
     const double left_duty = applyKick(left_track_, d.left_duty, d.mode, now, left_kick);
     const double right_duty = applyKick(right_track_, d.right_duty, d.mode, now, right_kick);
 
-    writeTrack(*left_motor_, left_track_, left_duty, now);
-    writeTrack(*right_motor_, right_track_, right_duty, now);
+    writeTrack("left", *left_motor_, left_track_, left_duty, now);
+    writeTrack("right", *right_motor_, right_track_, right_duty, now);
 
     last_left_value_ = left_duty;
     last_right_value_ = right_duty;
@@ -353,16 +430,22 @@ private:
   void publishOdometry()
   {
     const rclcpp::Time now = this->get_clock()->now();
-    double dt = (now - last_odom_time_).seconds();
-    last_odom_time_ = now;
-    if (dt <= 0.0 || dt > 1.0) {
-      dt = 0.0;  // skip integration on clock jumps / first tick
+    // dt on the steady clock (immune to wall-clock / sim-time jumps); the stamps
+    // below still use the node clock.
+    const SteadyTime steady_now = SteadyClock::now();
+    double dt = std::chrono::duration<double>(steady_now - last_odom_steady_).count();
+    last_odom_steady_ = steady_now;
+    if (!(dt > 0.0) || dt > 1.0) {
+      dt = 0.0;  // skip integration on stalls / first tick
     }
 
-    // Integrate the commanded body velocity (exact for piecewise-constant input).
+    // Integrate the commanded body velocity with the midpoint heading
+    // (theta + w*dt/2): second-order accurate on arcs, not exact (the chord of
+    // the arc is slightly shorter than v*dt).
+    const double theta_mid = theta_ + 0.5 * cur_ang_vel_ * dt;
+    x_ += cur_lin_vel_ * std::cos(theta_mid) * dt;
+    y_ += cur_lin_vel_ * std::sin(theta_mid) * dt;
     theta_ += cur_ang_vel_ * dt;
-    x_ += cur_lin_vel_ * std::cos(theta_) * dt;
-    y_ += cur_lin_vel_ * std::sin(theta_) * dt;
 
     tf2::Quaternion q;
     q.setRPY(0.0, 0.0, theta_);
@@ -412,8 +495,13 @@ private:
   // tracks and reset of the per-track state.
   void stop()
   {
-    left_motor_->stop();
-    right_motor_->stop();
+    const bool left_ok = left_motor_->stop();
+    const bool right_ok = right_motor_->stop();
+    if ((!left_ok || !right_ok) && motors_ok_) {
+      RCLCPP_ERROR(
+        this->get_logger(), "Stop: I2C write failed (left=%d right=%d); outputs may still be on",
+        left_ok ? 1 : 0, right_ok ? 1 : 0);
+    }
     last_left_value_ = 0.0;
     last_right_value_ = 0.0;
     left_track_ = Track{};
@@ -440,6 +528,7 @@ private:
   double breakaway_duty_straight_ = 0.0;
   double breakaway_duty_spin_ = 0.0;
   int64_t breakaway_ms_ = 0;
+  bool motors_ok_ = false;
 
   // Latest command (written by the callback, read by the tick).
   double cmd_lin_ = 0.0, cmd_ang_ = 0.0;
@@ -460,7 +549,7 @@ private:
   std::string base_frame_ = "base_footprint";
   double x_ = 0.0, y_ = 0.0, theta_ = 0.0;
   double cur_lin_vel_ = 0.0, cur_ang_vel_ = 0.0;
-  rclcpp::Time last_odom_time_;
+  SteadyTime last_odom_steady_{};
 };
 
 int main(int argc, char * argv[])
