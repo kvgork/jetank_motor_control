@@ -27,6 +27,9 @@ if(BUILD_TESTING)
   # comment the line when this package is in a git repo and when
   # a copyright and license is added to all source files
   set(ament_cmake_cpplint_FOUND TRUE)
+  # skip xmllint: it fetches the package.xml XSD from download.ros.org, which
+  # is unavailable offline (same pattern as jetank_detection / jetank_manipulation)
+  set(ament_cmake_xmllint_FOUND TRUE)
   ament_lint_auto_find_test_dependencies()
 endif()
 
@@ -94,6 +97,9 @@ if(BUILD_TESTING)
 
   ament_add_gtest(test_cmd_sanitize test/test_cmd_sanitize.cpp)
   target_include_directories(test_cmd_sanitize PRIVATE include)
+
+  ament_add_gtest(test_duty_map test/test_duty_map.cpp)
+  target_include_directories(test_duty_map PRIVATE include)
 endif()
 
 ament_package()

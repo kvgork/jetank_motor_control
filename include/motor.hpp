@@ -8,7 +8,11 @@
 class Motor
 {
 public:
-  Motor(rclcpp::Logger logger, int motor_num, double alpha = 1.0, double beta = 0.0);
+  // pwm_frequency [Hz] is clamped to the PCA9685 range (24-1526 Hz). Both motors share
+  // one PCA9685, so the last constructed Motor wins; pass the same value to both.
+  Motor(
+    rclcpp::Logger logger, int motor_num, double alpha = 1.0, double beta = 0.0,
+    int pwm_frequency = 1600);
   ~Motor();
 
   // Owns an I2C file descriptor; copying would double-close it. Held via
@@ -17,6 +21,9 @@ public:
   Motor & operator=(const Motor &) = delete;
 
   void setValue(double value);
+  // Signed duty in [-1, 1], already trimmed by the caller (see duty_map.hpp).
+  // Quantised to byte = int(255 * |duty|); byte 0 routes to stop() (PWM full-off).
+  void setDuty(double duty);
   void stop();
 
 private:
@@ -34,7 +41,7 @@ private:
   bool readRegister(uint8_t reg, uint8_t & value);
 
   void resetPCA9685();
-  void setPWMFreq(int freq);
+  void setPWMFreq(double freq);
   void setPWM(int channel, int on, int off);
   void setPin(int pin, int value);
   void setState(int value, int speed);

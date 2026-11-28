@@ -1,4 +1,5 @@
 #include "motor.hpp"
+#include "jetank_motor_control/duty_map.hpp"
 #include "rclcpp/rclcpp.hpp"
 #include <unistd.h>
 #include <fcntl.h>
@@ -21,7 +22,8 @@
 #define AI 0x20      // MODE1 register auto-increment
 #define OUTDRV 0x04
 
-Motor::Motor(rclcpp::Logger logger, int motor_num, double alpha, double beta)
+Motor::Motor(
+  rclcpp::Logger logger, int motor_num, double alpha, double beta, int pwm_frequency)
 : logger_(logger), motor_num_(motor_num), alpha_(alpha), beta_(beta), i2c_fd_(-1)
 {
   RCLCPP_INFO(
@@ -44,7 +46,7 @@ Motor::Motor(rclcpp::Logger logger, int motor_num, double alpha, double beta)
       throw std::runtime_error("Failed to open I2C connection");
     }
     resetPCA9685();
-    setPWMFreq(1600);
+    setPWMFreq(static_cast<double>(pwm_frequency));
     // Channels 0-3 are not wired (B10); earlier versions drove them. Clear
     // them once here (each motor clears its own former pair, so every channel
     // is cleared exactly once) in case a previous run left them non-zero.
@@ -99,6 +101,24 @@ void Motor::setState(int value, int speed)
     setPin(rev_pin, 0);
   }
 
+}
+
+void Motor::setDuty(double duty)
+{
+  using namespace jetank_motor_control;
+  const int byte = duty_to_byte(duty);
+  if (byte == 0) {
+    stop();  // zero -> PWM full-off, direction pins low
+    return;
+  }
+  setPWM(pwm_pin, 0, byte_to_pwm_count(byte));
+  if (duty > 0.0) {
+    setPin(fwd_pin, 1);
+    setPin(rev_pin, 0);
+  } else {
+    setPin(fwd_pin, 0);
+    setPin(rev_pin, 1);
+  }
 }
 
 void Motor::stop()
@@ -217,10 +237,13 @@ void Motor::resetPCA9685()
   RCLCPP_INFO(logger_, "PCA9685 reset completed");
 }
 
-void Motor::setPWMFreq(int freq)
+void Motor::setPWMFreq(double freq)
 {
-  double prescaleval = 25000000.0 / (4096.0 * freq) - 1.0;
-  uint8_t prescale = static_cast<uint8_t>(std::floor(prescaleval + 0.5));
+  const auto ps = jetank_motor_control::pwm_prescale(freq);
+  const uint8_t prescale = static_cast<uint8_t>(ps.prescale);  // 3..255, cannot wrap
+  RCLCPP_INFO(
+    logger_, "PCA9685 PWM frequency: requested %.1f Hz%s, prescale %d, actual %.1f Hz",
+    ps.requested_hz, ps.clamped ? " (clamped to 24-1526 Hz)" : "", ps.prescale, ps.actual_hz);
 
   uint8_t oldmode;
   readRegister(MODE1, oldmode);

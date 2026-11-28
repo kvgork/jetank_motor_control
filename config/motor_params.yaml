@@ -18,3 +18,21 @@ robot_controller:
     track_width: 0.11
     max_linear_velocity: 1.0
     max_angular_velocity: 2.0
+
+    # --- Duty map / minimum-duty parameters (F2.2) -------------------------
+    # Defaults reproduce the behaviour before F2. See
+    # include/jetank_motor_control/duty_map.hpp for the frozen contract.
+    # Duty intercept i per mode: duty = sign * (i + (1 - i) * |v| / max_linear_velocity)
+    duty_intercept_straight: 0.0
+    duty_intercept_spin: 0.0
+    # Wheel speed [m/s] below which a track is switched off (sustained floor, F4)
+    min_wheel_speed_straight: 0.0
+    min_wheel_speed_spin: 0.0
+    # Breakaway kick when a track starts from rest (breakaway_ms 0 = off)
+    breakaway_duty_straight: 0.0
+    breakaway_duty_spin: 0.0
+    breakaway_ms: 0
+    # Cap on the duty actually used (desaturation target), in (0, 1]
+    max_duty: 1.0
+    # PCA9685 PWM frequency [Hz]; clamped to 24-1526 (1600 -> prescale 3, 1526 Hz)
+    pwm_frequency: 1600

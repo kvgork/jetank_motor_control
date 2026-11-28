@@ -2,15 +2,31 @@
 #include <geometry_msgs/msg/twist.hpp>
 #include <geometry_msgs/msg/transform_stamped.hpp>
 #include <nav_msgs/msg/odometry.hpp>
+#include <std_msgs/msg/float32_multi_array.hpp>
 #include <std_msgs/msg/string.hpp>
 #include <tf2/LinearMath/Quaternion.h>
 #include <tf2_ros/transform_broadcaster.h>
+#include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <memory>
-#include <chrono>
 #include <sstream>
+#include <string>
 #include "motor.hpp"
 #include "jetank_motor_control/cmd_sanitize.hpp"
+#include "jetank_motor_control/duty_map.hpp"
+
+namespace
+{
+using SteadyClock = std::chrono::steady_clock;
+using SteadyTime = SteadyClock::time_point;
+
+constexpr auto kTick = std::chrono::milliseconds(20);       // 50 Hz control tick
+constexpr auto kWatchdog = std::chrono::milliseconds(1000);  // stop after this long without cmd
+constexpr auto kRekickLockout = std::chrono::milliseconds(500);
+constexpr auto kRefresh = std::chrono::milliseconds(1000);   // re-write unchanged outputs
+constexpr int kReportEveryTicks = 5;                         // applied_duty at 10 Hz when idle
+}  // namespace
 
 class RobotController : public rclcpp::Node
 {
@@ -23,11 +39,24 @@ public:
     this->declare_parameter<int>("right_motor", 1);
     this->declare_parameter<double>("left_motor_alpha", 1.0);
     this->declare_parameter<double>("right_motor_alpha", 1.0);
-    this->declare_parameter<double>("left_motor_beta", 0.0);       // Add beta parameters
+    // beta cannot be a deadband offset (it would move a track at a zero
+    // command); the duty map ignores it. Kept declared so old configs load.
+    this->declare_parameter<double>("left_motor_beta", 0.0);
     this->declare_parameter<double>("right_motor_beta", 0.0);
     this->declare_parameter<double>("track_width", 0.11);
     this->declare_parameter<double>("max_linear_velocity", 1.0);
     this->declare_parameter<double>("max_angular_velocity", 2.0);
+    // Duty map (see jetank_motor_control/duty_map.hpp). All defaults reproduce
+    // the pre-F2 behaviour.
+    this->declare_parameter<double>("duty_intercept_straight", 0.0);
+    this->declare_parameter<double>("duty_intercept_spin", 0.0);
+    this->declare_parameter<double>("min_wheel_speed_straight", 0.0);
+    this->declare_parameter<double>("min_wheel_speed_spin", 0.0);
+    this->declare_parameter<double>("breakaway_duty_straight", 0.0);
+    this->declare_parameter<double>("breakaway_duty_spin", 0.0);
+    this->declare_parameter<int>("breakaway_ms", 0);
+    this->declare_parameter<double>("max_duty", 1.0);
+    this->declare_parameter<int>("pwm_frequency", 1600);
     // Open-loop odometry (no wheel encoders -> integrate commanded velocity).
     // This is the fast path that provides the odom->base_footprint TF the
     // mobile-grasp approach servo + grasp recovery require on hardware. It
@@ -40,22 +69,42 @@ public:
     // Get parameters
     int left_motor = this->get_parameter("left_motor").as_int();
     int right_motor = this->get_parameter("right_motor").as_int();
-    double left_alpha = this->get_parameter("left_motor_alpha").as_double();
-    double right_alpha = this->get_parameter("right_motor_alpha").as_double();
-    double left_beta = this->get_parameter("left_motor_beta").as_double();
-    double right_beta = this->get_parameter("right_motor_beta").as_double();
-    track_width_ = this->get_parameter("track_width").as_double();
-    max_linear_velocity_ = this->get_parameter("max_linear_velocity").as_double();
-    max_angular_velocity_ = this->get_parameter("max_angular_velocity").as_double();
+    const double left_beta = this->get_parameter("left_motor_beta").as_double();
+    const double right_beta = this->get_parameter("right_motor_beta").as_double();
+    if (left_beta != 0.0 || right_beta != 0.0) {
+      RCLCPP_WARN(
+        this->get_logger(),
+        "left/right_motor_beta (%.3f / %.3f) are ignored: a non-zero beta would move a "
+        "track at a zero command. Use duty_intercept_* / min_wheel_speed_* instead.",
+        left_beta, right_beta);
+    }
+
+    map_.left_alpha = this->get_parameter("left_motor_alpha").as_double();
+    map_.right_alpha = this->get_parameter("right_motor_alpha").as_double();
+    map_.track_width = this->get_parameter("track_width").as_double();
+    map_.max_linear_velocity = this->get_parameter("max_linear_velocity").as_double();
+    map_.max_angular_velocity = this->get_parameter("max_angular_velocity").as_double();
+    map_.max_duty = this->get_parameter("max_duty").as_double();
+    map_.intercept_straight = this->get_parameter("duty_intercept_straight").as_double();
+    map_.intercept_spin = this->get_parameter("duty_intercept_spin").as_double();
+    map_.min_wheel_speed_straight = this->get_parameter("min_wheel_speed_straight").as_double();
+    map_.min_wheel_speed_spin = this->get_parameter("min_wheel_speed_spin").as_double();
+    breakaway_duty_straight_ = this->get_parameter("breakaway_duty_straight").as_double();
+    breakaway_duty_spin_ = this->get_parameter("breakaway_duty_spin").as_double();
+    breakaway_ms_ = std::max<int64_t>(0, this->get_parameter("breakaway_ms").as_int());
+    const int pwm_frequency = static_cast<int>(this->get_parameter("pwm_frequency").as_int());
+    validateParams();
+
     publish_odom_ = this->get_parameter("publish_odom").as_bool();
     odom_frame_ = this->get_parameter("odom_frame").as_string();
     base_frame_ = this->get_parameter("base_frame").as_string();
     double odom_rate = this->get_parameter("odom_rate").as_double();
 
-    left_motor_ = std::make_unique<Motor>(this->get_logger(), left_motor, left_alpha, left_beta);
+    // Alpha trim is applied by the duty map, so the Motors get the identity
+    // (their own alpha/beta only matter for the legacy setValue()).
+    left_motor_ = std::make_unique<Motor>(this->get_logger(), left_motor, 1.0, 0.0, pwm_frequency);
     right_motor_ = std::make_unique<Motor>(
-      this->get_logger(), right_motor, right_alpha,
-      right_beta);
+      this->get_logger(), right_motor, 1.0, 0.0, pwm_frequency);
 
     stop();
 
@@ -66,19 +115,22 @@ public:
     );
 
     status_publisher_ = this->create_publisher<std_msgs::msg::String>("robot_status", 10);
+    applied_duty_publisher_ = this->create_publisher<std_msgs::msg::Float32MultiArray>(
+      "/robot_controller/applied_duty", 10);
 
     timer_ = this->create_wall_timer(
       std::chrono::milliseconds(1000),
       std::bind(&RobotController::publishStatus, this)
     );
 
-    safety_timer_ = this->create_wall_timer(
-      std::chrono::milliseconds(500),
-      std::bind(&RobotController::safetyCheck, this)
-    );
+    // Single control tick: owns every PCA9685 write while running. The
+    // callbacks only store the latest command. create_wall_timer runs on the
+    // steady clock; the default single-threaded executor never runs the
+    // callbacks and the tick concurrently, so no lock is needed.
+    control_timer_ = this->create_wall_timer(
+      kTick, std::bind(&RobotController::controlTick, this));
 
-    last_cmd_time_ = this->get_clock()->now();
-    last_odom_time_ = last_cmd_time_;
+    last_odom_time_ = this->get_clock()->now();
 
     if (publish_odom_) {
       odom_publisher_ = this->create_publisher<nav_msgs::msg::Odometry>("/odom", 10);
@@ -114,12 +166,69 @@ public:
   }
 
 private:
+  // Per-track state for the breakaway kick wrapper and write de-duplication.
+  struct Track
+  {
+    int prev_sign = 0;            // sign of the target at the previous tick
+    bool kicking = false;
+    SteadyTime kick_end{};
+    bool has_kicked = false;
+    SteadyTime last_kick_start{};
+    bool written = false;
+    int last_signed_byte = 0;     // what was last written (sign * byte)
+    SteadyTime last_write{};
+  };
+
+  double bad(const char * name, double v, double fallback)
+  {
+    RCLCPP_WARN(this->get_logger(), "Invalid %s=%g, using %g", name, v, fallback);
+    return fallback;
+  }
+
+  void validateParams()
+  {
+    if (!(map_.track_width > 0.0)) {
+      map_.track_width = bad("track_width", map_.track_width, 0.11);
+    }
+    if (!(map_.max_linear_velocity > 0.0)) {
+      map_.max_linear_velocity = bad("max_linear_velocity", map_.max_linear_velocity, 1.0);
+    }
+    if (!(map_.max_angular_velocity > 0.0)) {
+      map_.max_angular_velocity = bad("max_angular_velocity", map_.max_angular_velocity, 2.0);
+    }
+    if (!(map_.max_duty > 0.0 && map_.max_duty <= 1.0)) {
+      map_.max_duty = bad("max_duty", map_.max_duty, 1.0);
+    }
+    for (double * a : {&map_.left_alpha, &map_.right_alpha}) {
+      if (!std::isfinite(*a) || *a < 0.0) {
+        *a = bad("motor_alpha", *a, 1.0);
+      }
+    }
+    for (double * i : {&map_.intercept_straight, &map_.intercept_spin}) {
+      if (!std::isfinite(*i) || *i < 0.0 || *i >= 1.0) {
+        *i = bad("duty_intercept_*", *i, 0.0);
+      }
+    }
+    for (double * m : {&map_.min_wheel_speed_straight, &map_.min_wheel_speed_spin}) {
+      if (!std::isfinite(*m) || *m < 0.0) {
+        *m = bad("min_wheel_speed_*", *m, 0.0);
+      }
+    }
+    for (double * b : {&breakaway_duty_straight_, &breakaway_duty_spin_}) {
+      if (!std::isfinite(*b) || *b < 0.0 || *b > 1.0) {
+        *b = bad("breakaway_duty_*", *b, 0.0);
+      }
+    }
+  }
+
   void cmdVelCallback(const geometry_msgs::msg::Twist::SharedPtr msg)
   {
     const auto cmd = jetank_motor_control::sanitize_cmd(msg->linear.x, msg->angular.z);
     if (!cmd.valid) {
-      // Non-finite command: stop the motors, do NOT refresh the watchdog.
-      stop();
+      // Non-finite command: the next tick stops the motors; the watchdog is
+      // NOT refreshed.
+      cmd_lin_ = 0.0;
+      cmd_ang_ = 0.0;
       RCLCPP_WARN_THROTTLE(
         this->get_logger(), *this->get_clock(), 2000,
         "Non-finite cmd_vel (linear.x=%f, angular.z=%f) rejected, motors stopped",
@@ -127,35 +236,118 @@ private:
       return;
     }
 
-    last_cmd_time_ = this->get_clock()->now();
+    cmd_lin_ = cmd.linear;
+    cmd_ang_ = cmd.angular;
+    last_cmd_time_ = SteadyClock::now();
+    have_cmd_ = true;
+  }
 
-    double lin_vel = cmd.linear;
-    double ang_vel = cmd.angular;
+  // Applies the breakaway kick to one track and returns the duty to write.
+  // A track "starts from rest" when its target sign becomes non-zero and
+  // differs from the sign at the previous tick (a sign change counts).
+  double applyKick(
+    Track & t, double target, jetank_motor_control::DriveMode mode, SteadyTime now,
+    bool & kicking_out)
+  {
+    const int sign = jetank_motor_control::duty_sign(target);
+    if (sign == 0 || sign != t.prev_sign) {
+      t.kicking = false;
+      if (sign != 0 && breakaway_ms_ > 0) {
+        const double kick_duty = (mode == jetank_motor_control::DriveMode::kSpin) ?
+          breakaway_duty_spin_ : breakaway_duty_straight_;
+        if (kick_duty > 0.0 && (!t.has_kicked || now - t.last_kick_start >= kRekickLockout)) {
+          t.kicking = true;
+          t.has_kicked = true;
+          t.last_kick_start = now;
+          t.kick_end = now + std::chrono::milliseconds(breakaway_ms_);
+        }
+      }
+    }
+    t.prev_sign = sign;
+    if (t.kicking && now >= t.kick_end) {
+      t.kicking = false;  // the kick ends by time
+    }
+    kicking_out = t.kicking;
+    if (!t.kicking) {
+      return target;
+    }
+    const double kick_duty = (mode == jetank_motor_control::DriveMode::kSpin) ?
+      breakaway_duty_spin_ : breakaway_duty_straight_;
+    // Capped at max_duty like every other duty: F4 calibrates with a reduced
+    // max_duty precisely to bound a runaway.
+    const double mag = std::min(map_.max_duty, std::max(kick_duty, std::fabs(target)));
+    return sign * mag;
+  }
 
-    lin_vel = std::max(-max_linear_velocity_, std::min(max_linear_velocity_, lin_vel));
-    ang_vel = std::max(-max_angular_velocity_, std::min(max_angular_velocity_, ang_vel));
+  void writeTrack(Motor & motor, Track & t, double duty, SteadyTime now)
+  {
+    using namespace jetank_motor_control;
+    const int sb = duty_sign(duty) * duty_to_byte(duty);
+    if (!t.written || sb != t.last_signed_byte || now - t.last_write >= kRefresh) {
+      motor.setDuty(duty);
+      t.written = true;
+      t.last_signed_byte = sb;
+      t.last_write = now;
+    }
+  }
 
-    double left_vel = lin_vel - (ang_vel * track_width_ / 2.0);
-    double right_vel = lin_vel + (ang_vel * track_width_ / 2.0);
+  void controlTick()
+  {
+    using namespace jetank_motor_control;
+    const SteadyTime now = SteadyClock::now();
 
-    double max_wheel_vel = std::max(std::abs(left_vel), std::abs(right_vel));
-    if (max_wheel_vel > max_linear_velocity_) {
-      left_vel = left_vel / max_wheel_vel * max_linear_velocity_;
-      right_vel = right_vel / max_wheel_vel * max_linear_velocity_;
+    // Watchdog on the steady clock: stop = 1.0 s + at most one tick after the
+    // last valid command.
+    const bool watchdog = !have_cmd_ || (now - last_cmd_time_) > kWatchdog;
+    if (watchdog && have_cmd_ && !watchdog_logged_) {
+      RCLCPP_WARN(this->get_logger(), "No cmd_vel received for 1.0 s, motors stopped");
+    }
+    watchdog_logged_ = watchdog;
+
+    const double lin = watchdog ? 0.0 : cmd_lin_;
+    const double ang = watchdog ? 0.0 : cmd_ang_;
+    const DutyCommand d = map_twist(lin, ang, map_);
+
+    bool left_kick = false;
+    bool right_kick = false;
+    const double left_duty = applyKick(left_track_, d.left_duty, d.mode, now, left_kick);
+    const double right_duty = applyKick(right_track_, d.right_duty, d.mode, now, right_kick);
+
+    writeTrack(*left_motor_, left_track_, left_duty, now);
+    writeTrack(*right_motor_, right_track_, right_duty, now);
+
+    last_left_value_ = left_duty;
+    last_right_value_ = right_duty;
+
+    // Open-loop odometry integrates the desaturated command twist; a track
+    // below its floor or in a kick contributes zero.
+    const bool left_zero = d.left_floored || left_kick;
+    const bool right_zero = d.right_floored || right_kick;
+    if (!left_zero && !right_zero) {
+      cur_lin_vel_ = d.linear;
+      cur_ang_vel_ = d.angular;
+    } else {
+      twist_from_wheels(
+        left_zero ? 0.0 : d.left_speed, right_zero ? 0.0 : d.right_speed,
+        map_.track_width, cur_lin_vel_, cur_ang_vel_);
     }
 
-    left_vel = std::clamp(left_vel / max_linear_velocity_, -1.0, 1.0);
-    right_vel = std::clamp(right_vel / max_linear_velocity_, -1.0, 1.0);
-
-    left_motor_->setValue(left_vel);
-    right_motor_->setValue(right_vel);
-
-    last_left_value_ = left_vel;
-    last_right_value_ = right_vel;
-
-    // Remember the clamped body-frame command for open-loop odometry integration.
-    cur_lin_vel_ = lin_vel;
-    cur_ang_vel_ = ang_vel;
+    // Applied-duty report (layout documented in duty_map.hpp).
+    const float report[4] = {
+      static_cast<float>(left_duty), static_cast<float>(right_duty),
+      static_cast<float>(d.mode == DriveMode::kSpin ? 1 : 0),
+      static_cast<float>((left_kick || right_kick) ? 1 : 0)};
+    bool changed = false;
+    for (int k = 0; k < 4; ++k) {
+      changed = changed || report[k] != last_report_[k];
+    }
+    if (changed || ++ticks_since_report_ >= kReportEveryTicks) {
+      std_msgs::msg::Float32MultiArray m;
+      m.data.assign(report, report + 4);
+      applied_duty_publisher_->publish(m);
+      std::copy(report, report + 4, last_report_);
+      ticks_since_report_ = 0;
+    }
   }
 
   void publishOdometry()
@@ -216,26 +408,17 @@ private:
     status_publisher_->publish(message);
   }
 
-  void safetyCheck()
-  {
-    auto now = this->get_clock()->now();
-    auto time_since_last_cmd = now - last_cmd_time_;
-
-    if (time_since_last_cmd.seconds() > 1.0) {
-      stop();
-      RCLCPP_WARN_THROTTLE(
-        this->get_logger(), *this->get_clock(), 5000,
-        "No cmd_vel received for %.1f seconds, motors stopped",
-        time_since_last_cmd.seconds());
-    }
-  }
-
+  // Immediate stop outside the tick (start-up, shutdown): full-off on both
+  // tracks and reset of the per-track state.
   void stop()
   {
     left_motor_->stop();
     right_motor_->stop();
     last_left_value_ = 0.0;
     last_right_value_ = 0.0;
+    left_track_ = Track{};
+    right_track_ = Track{};
+    left_track_.written = right_track_.written = true;
     // Zero the integrated velocity so odometry holds still while stopped.
     cur_lin_vel_ = 0.0;
     cur_ang_vel_ = 0.0;
@@ -246,15 +429,27 @@ private:
 
   rclcpp::Subscription<geometry_msgs::msg::Twist>::SharedPtr cmd_vel_subscription_;
   rclcpp::Publisher<std_msgs::msg::String>::SharedPtr status_publisher_;
+  rclcpp::Publisher<std_msgs::msg::Float32MultiArray>::SharedPtr applied_duty_publisher_;
   rclcpp::Publisher<nav_msgs::msg::Odometry>::SharedPtr odom_publisher_;
   std::unique_ptr<tf2_ros::TransformBroadcaster> tf_broadcaster_;
   rclcpp::TimerBase::SharedPtr timer_;
-  rclcpp::TimerBase::SharedPtr safety_timer_;
+  rclcpp::TimerBase::SharedPtr control_timer_;
   rclcpp::TimerBase::SharedPtr odom_timer_;
 
-  double track_width_;
-  double max_linear_velocity_;
-  double max_angular_velocity_;
+  jetank_motor_control::DutyMapParams map_;
+  double breakaway_duty_straight_ = 0.0;
+  double breakaway_duty_spin_ = 0.0;
+  int64_t breakaway_ms_ = 0;
+
+  // Latest command (written by the callback, read by the tick).
+  double cmd_lin_ = 0.0, cmd_ang_ = 0.0;
+  bool have_cmd_ = false;
+  SteadyTime last_cmd_time_{};
+  bool watchdog_logged_ = false;
+
+  Track left_track_, right_track_;
+  float last_report_[4] = {0.f, 0.f, 0.f, 0.f};
+  int ticks_since_report_ = 0;
 
   double last_left_value_ = 0.0;
   double last_right_value_ = 0.0;
@@ -266,8 +461,6 @@ private:
   double x_ = 0.0, y_ = 0.0, theta_ = 0.0;
   double cur_lin_vel_ = 0.0, cur_ang_vel_ = 0.0;
   rclcpp::Time last_odom_time_;
-
-  rclcpp::Time last_cmd_time_;
 };
 
 int main(int argc, char * argv[])
