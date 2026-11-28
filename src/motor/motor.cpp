@@ -34,10 +34,14 @@ Motor::Motor(
     pwm_pin = 8;
     fwd_pin = 9;
     rev_pin = 10;
+    aux_fwd_ = 0;
+    aux_rev_ = 1;
   } else {
     pwm_pin = 13;
     fwd_pin = 12;
     rev_pin = 11;
+    aux_fwd_ = 3;
+    aux_rev_ = 2;
   }
 
 
@@ -54,13 +58,11 @@ Motor::Motor(
     dir_ = 0;
     resetPCA9685();
     setPWMFreq(static_cast<double>(pwm_frequency));
-    // Channels 0-3 are not wired (B10); earlier versions drove them. Clear
-    // them once here (each motor clears its own former pair, so every channel
-    // is cleared exactly once) in case a previous run left them non-zero.
-    const int legacy_a = (motor_num_ == 0) ? 0 : 3;
-    const int legacy_b = (motor_num_ == 0) ? 1 : 2;
-    setPWM(legacy_a, 0, 4096);
-    setPWM(legacy_b, 0, 4096);
+    // Channels 0-3 carry a second drive path (left 0 fwd / 1 rev, right 3 fwd /
+    // 2 rev), mirroring the PWM as the pre-F2 code did. Removing it (F2.1b)
+    // stopped the right track after the 2026-11 rebuild, so it is required.
+    setPWM(aux_fwd_, 0, 4096);
+    setPWM(aux_rev_, 0, 4096);
     if (ok_) {
       RCLCPP_INFO(logger_, "Motor %d initialized successfully", motor_num_);
     }
@@ -104,9 +106,13 @@ void Motor::setState(int value, int speed)
   if (value > 0) {
     setPin(fwd_pin, 1);
     setPin(rev_pin, 0);
+    setPWM(aux_fwd_, 0, speed * 16);
+    setPWM(aux_rev_, 0, 4096);
   } else if (value < 0) {
     setPin(fwd_pin, 0);
     setPin(rev_pin, 1);
+    setPWM(aux_rev_, 0, speed * 16);
+    setPWM(aux_fwd_, 0, 4096);
   } else {
     setPin(fwd_pin, 0);
     setPin(rev_pin, 0);
@@ -129,12 +135,16 @@ bool Motor::setDuty(double duty)
     dir_ = kDirUnknown;
     const int off_pin = (want > 0) ? rev_pin : fwd_pin;
     const int on_pin = (want > 0) ? fwd_pin : rev_pin;
-    if (!setPWM(pwm_pin, 0, 4096) || !setPin(off_pin, 0) || !setPin(on_pin, 1)) {
+    if (!setPWM(pwm_pin, 0, 4096) || !setPWM(aux_fwd_, 0, 4096) ||
+      !setPWM(aux_rev_, 0, 4096) || !setPin(off_pin, 0) || !setPin(on_pin, 1))
+    {
       return false;
     }
     dir_ = want;
   }
-  return setPWM(pwm_pin, 0, byte_to_pwm_count(byte));
+  const int count = byte_to_pwm_count(byte);
+  const int aux_on = (want > 0) ? aux_fwd_ : aux_rev_;
+  return setPWM(pwm_pin, 0, count) && setPWM(aux_on, 0, count);
 }
 
 bool Motor::stop()
@@ -144,6 +154,8 @@ bool Motor::stop()
   // Force the PWM channel fully off (LEDn_OFF_H bit 4 = full-off), in addition
   // to clearing the direction pins.
   ok = setPWM(pwm_pin, 0, 4096) && ok;
+  ok = setPWM(aux_fwd_, 0, 4096) && ok;
+  ok = setPWM(aux_rev_, 0, 4096) && ok;
   dir_ = ok ? 0 : kDirUnknown;
   return ok;
 }

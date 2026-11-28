@@ -38,6 +38,7 @@ public:
 private:
   rclcpp::Logger logger_;
   int motor_num_, pwm_pin, fwd_pin, rev_pin;
+  int aux_fwd_ = -1, aux_rev_ = -1;  // second drive path on channels 0-3
   double alpha_, beta_;
   int i2c_fd_;
   bool ok_ = false;
