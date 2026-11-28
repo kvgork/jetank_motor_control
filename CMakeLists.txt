@@ -16,6 +16,7 @@ find_package(diagnostic_msgs REQUIRED)
 find_package(lifecycle_msgs REQUIRED)
 find_package(controller_manager_msgs REQUIRED)
 find_package(geometry_msgs REQUIRED)
+find_package(sensor_msgs REQUIRED)
 find_package(nav_msgs REQUIRED)
 find_package(tf2 REQUIRED)
 find_package(tf2_ros REQUIRED)
@@ -45,7 +46,7 @@ add_executable(robot_controller
   src/motor/robot_controller.cpp)
 
 ament_target_dependencies(robot_controller
-  rclcpp geometry_msgs std_msgs nav_msgs tf2 tf2_ros)
+  rclcpp geometry_msgs sensor_msgs std_msgs nav_msgs tf2 tf2_ros)
 ament_target_dependencies(jetank_motor_lib rclcpp)
 target_link_libraries(robot_controller jetank_motor_lib)
 
@@ -120,6 +121,9 @@ if(BUILD_TESTING)
 
   ament_add_gtest(test_stall_relief test/test_stall_relief.cpp)
   target_include_directories(test_stall_relief PRIVATE include)
+
+  ament_add_gtest(test_ina219 test/test_ina219.cpp)
+  target_include_directories(test_ina219 PRIVATE include)
 endif()
 
 ament_package()

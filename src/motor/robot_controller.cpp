@@ -2,6 +2,7 @@
 #include <geometry_msgs/msg/twist.hpp>
 #include <geometry_msgs/msg/transform_stamped.hpp>
 #include <nav_msgs/msg/odometry.hpp>
+#include <sensor_msgs/msg/battery_state.hpp>
 #include <std_msgs/msg/float32_multi_array.hpp>
 #include <std_msgs/msg/string.hpp>
 #include <tf2/LinearMath/Quaternion.h>
@@ -9,12 +10,15 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <limits>
 #include <memory>
 #include <sstream>
 #include <string>
+#include <vector>
 #include "motor.hpp"
 #include "jetank_motor_control/cmd_sanitize.hpp"
 #include "jetank_motor_control/duty_map.hpp"
+#include "jetank_motor_control/ina219.hpp"
 
 namespace
 {
@@ -28,6 +32,11 @@ constexpr auto kRefresh = std::chrono::milliseconds(1000);   // re-write unchang
 constexpr int64_t kMaxBreakawayMs = 1000;
 constexpr int kWriteFailLogThreshold = 5;                    // consecutive failures before ERROR
 constexpr int kReportEveryTicks = 5;                         // applied_duty at 10 Hz when idle
+// Battery: one reading per second = 50 ticks; the last kBatterySamples ticks of
+// each cycle take one INA219 sample each (20 ms apart), the cycle ends with the
+// median. A sample is one short I2C transaction, so no tick ever sleeps.
+constexpr int kBatteryCycleTicks = 50;
+constexpr int kBatterySamples = 5;
 }  // namespace
 
 class RobotController : public rclcpp::Node
@@ -159,6 +168,13 @@ public:
     // callbacks and the tick concurrently, so no lock is needed.
     control_timer_ = this->create_wall_timer(
       kTick, std::bind(&RobotController::controlTick, this));
+
+    // Battery readout (display only): its own timer and file descriptor, never
+    // writes the INA219, never stops or limits anything.
+    battery_publisher_ = this->create_publisher<sensor_msgs::msg::BatteryState>(
+      "/battery_state", 10);
+    battery_timer_ = this->create_wall_timer(
+      kTick, std::bind(&RobotController::batteryTick, this));
 
     last_odom_steady_ = SteadyClock::now();
 
@@ -427,6 +443,45 @@ private:
     }
   }
 
+  // Samples the INA219 on the last kBatterySamples ticks of every 50-tick
+  // cycle and publishes the median. A read error or an implausible value is
+  // published as unknown (NaN, present=false), never as a low battery.
+  void batteryTick()
+  {
+    ++battery_ticks_;
+    if (battery_ticks_ <= kBatteryCycleTicks - kBatterySamples) {
+      return;
+    }
+    const double v = ina_.readBusVolts();
+    battery_samples_.push_back(jetank_motor_control::plausible_pack_volts(v));
+    if (battery_ticks_ < kBatteryCycleTicks) {
+      return;
+    }
+    battery_ticks_ = 0;
+    const double volts = jetank_motor_control::median_finite(battery_samples_);
+    battery_samples_.clear();
+
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    sensor_msgs::msg::BatteryState m;
+    m.header.stamp = this->get_clock()->now();
+    m.voltage = static_cast<float>(volts);
+    m.current = static_cast<float>(nan);
+    m.charge = static_cast<float>(nan);
+    m.capacity = static_cast<float>(nan);
+    m.design_capacity = static_cast<float>(nan);
+    m.percentage = static_cast<float>(nan);
+    m.power_supply_status = sensor_msgs::msg::BatteryState::POWER_SUPPLY_STATUS_UNKNOWN;
+    m.power_supply_health = sensor_msgs::msg::BatteryState::POWER_SUPPLY_HEALTH_UNKNOWN;
+    m.power_supply_technology = sensor_msgs::msg::BatteryState::POWER_SUPPLY_TECHNOLOGY_UNKNOWN;
+    m.present = std::isfinite(volts);
+    battery_publisher_->publish(m);
+    if (!m.present) {
+      RCLCPP_WARN_THROTTLE(
+        this->get_logger(), *this->get_clock(), 30000,
+        "INA219 battery read failed or implausible (not 6-13.5 V): publishing unknown");
+    }
+  }
+
   void publishOdometry()
   {
     const rclcpp::Time now = this->get_clock()->now();
@@ -523,6 +578,8 @@ private:
   rclcpp::TimerBase::SharedPtr timer_;
   rclcpp::TimerBase::SharedPtr control_timer_;
   rclcpp::TimerBase::SharedPtr odom_timer_;
+  rclcpp::Publisher<sensor_msgs::msg::BatteryState>::SharedPtr battery_publisher_;
+  rclcpp::TimerBase::SharedPtr battery_timer_;
 
   jetank_motor_control::DutyMapParams map_;
   double breakaway_duty_straight_ = 0.0;
@@ -542,6 +599,11 @@ private:
 
   double last_left_value_ = 0.0;
   double last_right_value_ = 0.0;
+
+  // Battery readout state.
+  jetank_motor_control::Ina219 ina_;
+  int battery_ticks_ = 0;
+  std::vector<double> battery_samples_;
 
   // Open-loop odometry state.
   bool publish_odom_ = true;
