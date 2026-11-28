@@ -65,6 +65,11 @@
         <state_interface name="position"/>
         <state_interface name="velocity"/>
         <param name="servo_id">1</param>
+        <!-- F3.6 arm stall watch (flag only, /diagnostics WARN): goal error > 15
+             ticks with no motion for 2 s. Stall relief stays OFF on arm joints
+             (relief under gravity would let the arm creep). Read only by
+             JetankSerialHardware. -->
+        <param name="stall_watch_ticks">15</param>
         <!-- Servo 1 turns opposite to the URDF/RViz convention. Invert in the
              driver (NOT the URDF <axis>): the driver ignores URDF axis, and its
              rad->tick write and tick->rad read are exact inverses, so flipping
@@ -81,6 +86,11 @@
         <state_interface name="position"/>
         <state_interface name="velocity"/>
         <param name="servo_id">2</param>
+        <!-- F3.6 arm stall watch (flag only, /diagnostics WARN): goal error > 15
+             ticks with no motion for 2 s. Stall relief stays OFF on arm joints
+             (relief under gravity would let the arm creep). Read only by
+             JetankSerialHardware. -->
+        <param name="stall_watch_ticks">15</param>
       </joint>
 
       <joint name="S3_joint">
@@ -91,6 +101,11 @@
         <state_interface name="position"/>
         <state_interface name="velocity"/>
         <param name="servo_id">3</param>
+        <!-- F3.6 arm stall watch (flag only, /diagnostics WARN): goal error > 15
+             ticks with no motion for 2 s. Stall relief stays OFF on arm joints
+             (relief under gravity would let the arm creep). Read only by
+             JetankSerialHardware. -->
+        <param name="stall_watch_ticks">15</param>
         <!-- Servo 3 turns opposite to URDF/RViz; invert in the driver (see
              S1_joint note above). Verified 2026-06-28 (arm-model audit). -->
         <param name="direction">-1</param>
@@ -166,6 +181,16 @@
         <param name="offset">202</param>
         <param name="ticks_per_rad">5875</param>
         <param name="direction">1</param>
+        <!-- F3.3 tracking stall relief (JetankSerialHardware only; 0 / absent =
+             off). While the jaw has a goal error >= stall_error_ticks and has
+             not moved for stall_time_s, the driver writes goal = present -/+
+             stall_relief_ticks (toward the commanded side) EVERY cycle, so the
+             jaw keeps a light force and follows a lost object. Nothing is
+             latched; the commanded goal is written again when the stall ends.
+             Start value 3; F3.0/F0.8 set the final numbers (dead zone + 1). -->
+        <param name="stall_relief_ticks">3</param>
+        <param name="stall_error_ticks">3</param>
+        <param name="stall_time_s">0.5</param>
       </joint>
 
       <!-- gripper_right_joint: own command interface so Gazebo can physically

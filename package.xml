@@ -16,6 +16,9 @@
 
   <!-- Messages compiled against (see CMakeLists find_package list) -->
   <depend>std_msgs</depend>
+  <depend>diagnostic_msgs</depend>
+  <depend>lifecycle_msgs</depend>
+  <depend>controller_manager_msgs</depend>
   <depend>geometry_msgs</depend>
   <depend>nav_msgs</depend>
   <depend>tf2</depend>

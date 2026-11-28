@@ -132,7 +132,8 @@ bool FeetechBus::send_packet(
 }
 
 bool FeetechBus::recv_packet(
-  uint8_t expected_id, std::vector<uint8_t> & params, uint8_t expected_param_len)
+  uint8_t expected_id, std::vector<uint8_t> & params, uint8_t expected_param_len,
+  uint8_t * err)
 {
   if (fd_ < 0) {
     return false;
@@ -182,6 +183,9 @@ bool FeetechBus::recv_packet(
         if (static_cast<uint8_t>(~sum & 0xFF) != buf[i + 5 + expected_param_len]) {
           continue;
         }
+        if (err != nullptr) {
+          *err = buf[i + 4];  // status ERR byte
+        }
         params.assign(buf.begin() + i + 5, buf.begin() + i + 5 + expected_param_len);
         return true;
       }
@@ -211,8 +215,12 @@ bool FeetechBus::recv_packet(
 }
 
 bool FeetechBus::write_register(
-  uint8_t id, uint8_t reg, const uint8_t * data, size_t data_len)
+  uint8_t id, uint8_t reg, const uint8_t * data, size_t data_len, uint8_t * err,
+  bool * replied)
 {
+  if (replied != nullptr) {
+    *replied = false;
+  }
   // Build [reg, data...] in the reusable scratch buffer (capacity kept across
   // calls — no per-call allocation once warm).
   scratch_.clear();
@@ -225,8 +233,13 @@ bool FeetechBus::write_register(
   if (expect_write_replies_) {
     // Default SRM (status return level) replies to every instruction: consume
     // the zero-param status packet if present (poll deadline as before), but
-    // do not fail the write if the servo stays silent.
-    recv_packet(id, scratch_, 0);
+    // do not fail the write if the servo stays silent. The ERR byte of a
+    // received reply is passed on; a missing reply is reported via `replied`
+    // only (it is NOT a miss for loss detection, see ServoHealth).
+    const bool got = recv_packet(id, scratch_, 0, err);
+    if (replied != nullptr) {
+      *replied = got;
+    }
   }
   // else: servos configured for no-reply mode on writes — return immediately.
   // NOTE: this is ONLY safe when the servos' status-return level (SRM) is
@@ -240,13 +253,13 @@ bool FeetechBus::write_register(
 }
 
 bool FeetechBus::read_register(
-  uint8_t id, uint8_t reg, uint8_t length, std::vector<uint8_t> & out)
+  uint8_t id, uint8_t reg, uint8_t length, std::vector<uint8_t> & out, uint8_t * err)
 {
   const uint8_t params[2] = {reg, length};
   if (!send_packet(id, INST_READ, params, sizeof(params))) {
     return false;
   }
-  return recv_packet(id, out, length);
+  return recv_packet(id, out, length, err);
 }
 
 bool FeetechBus::ping(uint8_t id)
@@ -257,27 +270,47 @@ bool FeetechBus::ping(uint8_t id)
   return recv_packet(id, scratch_, 0);
 }
 
-bool FeetechBus::set_torque(uint8_t id, bool on)
+bool FeetechBus::set_torque(uint8_t id, bool on, uint8_t * err, bool * replied)
 {
   const uint8_t value = on ? 1 : 0;
-  return write_register(id, REG_TORQUE_ENABLE, &value, 1);
+  return write_register(id, REG_TORQUE_ENABLE, &value, 1, err, replied);
 }
 
-bool FeetechBus::write_goal_position(uint8_t id, uint16_t ticks)
+bool FeetechBus::write_goal_position(uint8_t id, uint16_t ticks, uint8_t * err, bool * replied)
 {
   // SCS is BIG-endian: high byte first.
   const uint8_t data[2] = {
     static_cast<uint8_t>((ticks >> 8) & 0xFF),
     static_cast<uint8_t>(ticks & 0xFF)};
-  return write_register(id, REG_GOAL_POSITION, data, sizeof(data));
+  return write_register(id, REG_GOAL_POSITION, data, sizeof(data), err, replied);
 }
 
-bool FeetechBus::read_present_position(uint8_t id, uint16_t & ticks)
+bool FeetechBus::read_present_position(uint8_t id, uint16_t & ticks, uint8_t * err)
 {
-  if (!read_register(id, REG_PRESENT_POSITION, 2, scratch_) || scratch_.size() != 2) {
+  if (!read_register(id, REG_PRESENT_POSITION, 2, scratch_, err) || scratch_.size() != 2) {
     return false;
   }
   ticks = static_cast<uint16_t>((scratch_[0] << 8) | scratch_[1]);  // SCS big-endian
+  return true;
+}
+
+bool FeetechBus::read_torque_enable(uint8_t id, bool & enabled, uint8_t * err)
+{
+  if (!read_register(id, REG_TORQUE_ENABLE, 1, scratch_, err) || scratch_.size() != 1) {
+    return false;
+  }
+  enabled = scratch_[0] != 0;
+  return true;
+}
+
+bool FeetechBus::read_telemetry(uint8_t id, Telemetry & out, uint8_t * err)
+{
+  if (!read_register(id, REG_PRESENT_LOAD, 4, scratch_, err) || scratch_.size() != 4) {
+    return false;
+  }
+  out.load_raw = static_cast<uint16_t>((scratch_[0] << 8) | scratch_[1]);  // BE like position
+  out.voltage_raw = scratch_[2];
+  out.temperature_c = scratch_[3];
   return true;
 }
 

@@ -54,21 +54,46 @@ public:
   void set_expect_write_replies(bool expect) {expect_write_replies_ = expect;}
   bool expect_write_replies() const {return expect_write_replies_;}
 
+  /// Result of the 4-byte telemetry read of registers 60..63.
+  struct Telemetry
+  {
+    uint16_t load_raw = 0;      ///< regs 60-61, BE, sign-magnitude (decode_servo_load_percent)
+    uint8_t voltage_raw = 0;    ///< reg 62, 0.1 V units
+    uint8_t temperature_c = 0;  ///< reg 63, degrees C
+  };
+
+  // Status ERR byte: every call below that waits for a reply takes an optional
+  // `err` out-parameter that receives the ERR byte of the status packet. It is
+  // only written when a valid reply was received.
+  //
+  // Write calls return false ONLY on a local TX failure (the reply is optional,
+  // see set_expect_write_replies). The optional `replied` out-parameter tells
+  // whether a valid status reply was consumed (always false when
+  // expect_write_replies is false).
+
   /// Enable/disable torque on a servo.
-  bool set_torque(uint8_t id, bool on);
+  bool set_torque(uint8_t id, bool on, uint8_t * err = nullptr, bool * replied = nullptr);
 
   /// Command a goal position (raw ticks, 0..4095).
-  bool write_goal_position(uint8_t id, uint16_t ticks);
+  bool write_goal_position(
+    uint8_t id, uint16_t ticks, uint8_t * err = nullptr, bool * replied = nullptr);
 
   /// Read the present position (raw ticks). Returns false on timeout/error.
-  bool read_present_position(uint8_t id, uint16_t & ticks);
+  bool read_present_position(uint8_t id, uint16_t & ticks, uint8_t * err = nullptr);
+
+  /// Read the torque-enable register (40). Returns false on timeout/error.
+  bool read_torque_enable(uint8_t id, bool & enabled, uint8_t * err = nullptr);
+
+  /// One 4-byte read of registers 60..63 (load, voltage, temperature).
+  bool read_telemetry(uint8_t id, Telemetry & out, uint8_t * err = nullptr);
 
   /// SCS / SCSCL control-table register addresses (memory map).
   enum Register : uint8_t
   {
     REG_TORQUE_ENABLE = 40,    // 0x28
     REG_GOAL_POSITION = 42,    // 0x2A (2 bytes, BIG-endian on SCS)
-    REG_PRESENT_POSITION = 56  // 0x38 (2 bytes, BIG-endian on SCS)
+    REG_PRESENT_POSITION = 56,  // 0x38 (2 bytes, BIG-endian on SCS)
+    REG_PRESENT_LOAD = 60       // 0x3C (2 bytes BE); 62 = voltage, 63 = temperature
   };
 
   // SCS15: 10-bit position, 0..1023 over ~300 deg, center 512.
@@ -85,8 +110,11 @@ private:
     INST_WRITE = 0x03
   };
 
-  bool write_register(uint8_t id, uint8_t reg, const uint8_t * data, size_t data_len);
-  bool read_register(uint8_t id, uint8_t reg, uint8_t length, std::vector<uint8_t> & out);
+  bool write_register(
+    uint8_t id, uint8_t reg, const uint8_t * data, size_t data_len, uint8_t * err,
+    bool * replied);
+  bool read_register(
+    uint8_t id, uint8_t reg, uint8_t length, std::vector<uint8_t> & out, uint8_t * err);
 
   /// Send a raw instruction packet (header/len/checksum added here). The
   /// packet is assembled in the reusable last_tx_ member buffer — no per-call
@@ -97,7 +125,9 @@ private:
   bool send_packet(uint8_t id, uint8_t instruction, const uint8_t * params, size_t param_len);
   /// Read a status packet body (params only, checksum verified). Returns false
   /// on timeout/framing/checksum error.
-  bool recv_packet(uint8_t expected_id, std::vector<uint8_t> & params, uint8_t expected_param_len);
+  bool recv_packet(
+    uint8_t expected_id, std::vector<uint8_t> & params, uint8_t expected_param_len,
+    uint8_t * err = nullptr);
 
   int fd_ = -1;
   /// Skip the reply-wait after WRITE instructions when false (see setter).

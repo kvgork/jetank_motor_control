@@ -2,6 +2,7 @@
 #define JETANK_MOTOR_CONTROL__JETANK_SERIAL_HARDWARE_HPP_
 
 #include <map>
+#include <memory>
 #include <string>
 #include <utility>
 #include <vector>
@@ -10,10 +11,16 @@
 #include "hardware_interface/hardware_info.hpp"
 #include "hardware_interface/system_interface.hpp"
 #include "hardware_interface/types/hardware_interface_return_values.hpp"
+#include "diagnostic_msgs/msg/diagnostic_array.hpp"
 #include "rclcpp/macros.hpp"
+#include "rclcpp/node.hpp"
+#include "rclcpp/publisher.hpp"
 #include "rclcpp_lifecycle/state.hpp"
+#include "std_msgs/msg/bool.hpp"
 
 #include "jetank_motor_control/feetech_bus.hpp"
+#include "jetank_motor_control/servo_health.hpp"
+#include "jetank_motor_control/stall_relief.hpp"
 
 namespace jetank_motor_control
 {
@@ -39,6 +46,11 @@ public:
     const rclcpp_lifecycle::State & previous_state) override;
 
   hardware_interface::CallbackReturn on_deactivate(
+    const rclcpp_lifecycle::State & previous_state) override;
+
+  /// Fault path: publishes /servo_bus/fault=true when entered from ACTIVE,
+  /// tries torque-off on every servo, closes the port, returns SUCCESS.
+  hardware_interface::CallbackReturn on_error(
     const rclcpp_lifecycle::State & previous_state) override;
 
   std::vector<hardware_interface::StateInterface> export_state_interfaces() override;
@@ -69,7 +81,24 @@ private:
     double * state_position = nullptr;
     double * state_velocity = nullptr;
     double * cmd_position = nullptr;
+
+    // --- F3.2 / F3.3 / F3.6 runtime state ---
+    int prev_ticks = 0;                 // tick of the previous good read (velocity jitter gate)
+    int present_ticks = 0;              // last good read
+    bool present_valid = false;
+    StallRelief stall;                  // relief (gripper) or watch-only (arm S1..S3)
+    bool stall_watch_only = false;      // relief off, flag only -> WARN in /diagnostics
+    FeetechBus::Telemetry telem;
+    bool telem_valid = false;
   };
+
+  /// Commanded goal in ticks (clamped, rounded). False when no valid command.
+  bool commanded_ticks(const ServoJoint & j, int & ticks) const;
+  static double steady_now();
+  /// Torque off on every servo (best effort) and close the port.
+  void shutdown_bus();
+  void publish_fault(bool fault);
+  void publish_diagnostics(double now, bool fault);
 
   double rad_to_ticks(const ServoJoint & j, double rad) const;
   double ticks_to_rad(const ServoJoint & j, double ticks) const;
@@ -91,6 +120,23 @@ private:
   std::map<std::string, std::map<std::string, double>> states_;
 
   std::vector<ServoJoint> servo_joints_;  // subset of joints with a servo_id
+
+  // Loss detection (pure state machine, steady-clock seconds).
+  ServoHealth health_;
+  bool active_ = false;  // ACTIVE with the port open: detection runs only then
+  HealthVerdict last_verdict_;
+
+  // Telemetry round-robin (one 4-byte read per slot) + 1 Hz publish.
+  std::size_t telem_next_ = 0;
+  double telem_last_ = 0.0;
+  double diag_last_ = 0.0;
+  double telem_period_s_ = 0.2;  // 1 / number of servos -> each servo once per second
+
+  // Fault reporting node: owned by the plugin, never spun (publishers need no
+  // executor), created in on_init().
+  rclcpp::Node::SharedPtr diag_node_;
+  rclcpp::Publisher<std_msgs::msg::Bool>::SharedPtr fault_pub_;
+  rclcpp::Publisher<diagnostic_msgs::msg::DiagnosticArray>::SharedPtr diag_pub_;
 
   // Virtual (non-servo) joint mirror list: state <- command pointer pairs,
   // precomputed in on_init() so read() avoids per-cycle name scans.

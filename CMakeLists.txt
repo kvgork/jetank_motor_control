@@ -12,6 +12,9 @@ find_package(rclcpp REQUIRED)
 find_package(rclcpp_lifecycle REQUIRED)
 find_package(pluginlib REQUIRED)
 find_package(std_msgs REQUIRED)
+find_package(diagnostic_msgs REQUIRED)
+find_package(lifecycle_msgs REQUIRED)
+find_package(controller_manager_msgs REQUIRED)
 find_package(geometry_msgs REQUIRED)
 find_package(nav_msgs REQUIRED)
 find_package(tf2 REQUIRED)
@@ -58,12 +61,20 @@ target_include_directories(jetank_serial_hardware PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
   $<INSTALL_INTERFACE:include>)
 ament_target_dependencies(jetank_serial_hardware
-  rclcpp rclcpp_lifecycle hardware_interface pluginlib)
+  rclcpp rclcpp_lifecycle hardware_interface pluginlib
+  std_msgs diagnostic_msgs lifecycle_msgs)
+
+# Non-real-time companion: turns the plugin's latched /servo_bus/fault into an
+# e-stop request and a controller deactivation (F3.2).
+add_executable(servo_bus_supervisor
+  src/hardware/servo_bus_supervisor.cpp)
+ament_target_dependencies(servo_bus_supervisor
+  rclcpp std_msgs controller_manager_msgs)
 # Export the plugin so pluginlib/controller_manager can discover the class.
 pluginlib_export_plugin_description_file(hardware_interface jetank_hardware.xml)
 
 # Install
-install(TARGETS robot_controller
+install(TARGETS robot_controller servo_bus_supervisor
   DESTINATION lib/${PROJECT_NAME})
 
 install(TARGETS jetank_serial_hardware
@@ -100,6 +111,12 @@ if(BUILD_TESTING)
 
   ament_add_gtest(test_duty_map test/test_duty_map.cpp)
   target_include_directories(test_duty_map PRIVATE include)
+
+  ament_add_gtest(test_servo_health test/test_servo_health.cpp)
+  target_include_directories(test_servo_health PRIVATE include)
+
+  ament_add_gtest(test_stall_relief test/test_stall_relief.cpp)
+  target_include_directories(test_stall_relief PRIVATE include)
 endif()
 
 ament_package()
