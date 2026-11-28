@@ -24,13 +24,17 @@ struct StallParams
 /// injected (seconds), no I/O.
 ///
 /// Stalled = the servo has a goal error but does not move (jaw on a sock or
-/// against a stop). While stalled, goal_to_write() returns
-/// present -/+ relief_ticks toward the commanded side EVERY cycle, so the
-/// servo keeps a light force and follows a lost object down. Nothing is
-/// latched in the servo: the moment the condition ends (error gone or the
-/// commanded goal changed) the commanded goal is returned again.
-/// The stalled decision is kept inside this object once made, so the relief
-/// moving the jaw does not itself cancel the stall.
+/// against a stop). While stalled, goal_to_write() returns a relief goal
+/// relief_ticks short of the present tick on the commanded side, so the servo
+/// keeps a light force and follows a lost object toward the command. The
+/// relief goal is MONOTONE toward the commanded value while stalled: it only
+/// ever moves toward the command, so an outward push on the jaw (against the
+/// command) cannot ratchet the goal away. If present moves away from the
+/// command by more than error_ticks beyond the position where it stalled, the
+/// stall is dropped and the commanded goal is written again (full force).
+/// Nothing is latched in the servo: the moment the condition ends (error gone,
+/// commanded goal changed by more than error_ticks, pushed away) the commanded
+/// goal is returned again.
 ///
 /// Timers advance only in on_sample() (fresh reads). on_miss() restarts them
 /// and drops the stalled state (re-qualified after no_motion_s).
@@ -63,9 +67,16 @@ public:
   {
     const int error = std::abs(commanded - present);
     if (stalled_) {
-      if (error < p_.error_ticks || std::abs(commanded - stall_commanded_) > p_.error_ticks) {
+      // dir_ = side of the command at stall time (+1 command above present).
+      const int pushed_away = -dir_ * (present - stall_present_);
+      if (
+        error < p_.error_ticks || std::abs(commanded - stall_commanded_) > p_.error_ticks ||
+        pushed_away > p_.error_ticks)
+      {
         reset();
+        return;
       }
+      relief_goal_ = relief_formula(present, commanded);  // monotone toward command
       return;
     }
     if (error < p_.error_ticks) {
@@ -81,6 +92,9 @@ public:
     if (now - ref_time_ >= p_.no_motion_s) {
       stalled_ = true;
       stall_commanded_ = commanded;
+      stall_present_ = present;
+      dir_ = commanded > present ? 1 : -1;
+      relief_goal_ = present + dir_ * p_.relief_ticks;  // first relief goal
     }
   }
 
@@ -92,19 +106,30 @@ public:
     if (!stalled_ || p_.relief_ticks <= 0 || commanded == present) {
       return commanded;
     }
-    if (commanded > present) {
-      return std::min(present + p_.relief_ticks, commanded);
-    }
-    return std::max(present - p_.relief_ticks, commanded);
+    return relief_formula(present, commanded);
   }
 
 private:
+  /// closing (dir -1): max(commanded, min(last_relief, present - relief));
+  /// opening (dir +1): min(commanded, max(last_relief, present + relief)).
+  /// Idempotent for a fixed present, so on_sample() and goal_to_write() agree.
+  int relief_formula(int present, int commanded) const
+  {
+    if (dir_ < 0) {
+      return std::max(commanded, std::min(relief_goal_, present - p_.relief_ticks));
+    }
+    return std::min(commanded, std::max(relief_goal_, present + p_.relief_ticks));
+  }
+
   StallParams p_;
   bool armed_ = false;
   bool stalled_ = false;
   int ref_tick_ = 0;
   double ref_time_ = 0.0;
   int stall_commanded_ = 0;
+  int stall_present_ = 0;   // present tick at the moment the stall was declared
+  int dir_ = -1;            // +1 command above present at stall time, -1 below
+  int relief_goal_ = 0;     // last relief goal (monotone toward the command)
 };
 
 }  // namespace jetank_motor_control

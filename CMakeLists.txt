@@ -115,6 +115,9 @@ if(BUILD_TESTING)
   ament_add_gtest(test_servo_health test/test_servo_health.cpp)
   target_include_directories(test_servo_health PRIVATE include)
 
+  ament_add_gtest(test_feetech_parse test/test_feetech_parse.cpp)
+  target_include_directories(test_feetech_parse PRIVATE include)
+
   ament_add_gtest(test_stall_relief test/test_stall_relief.cpp)
   target_include_directories(test_stall_relief PRIVATE include)
 endif()

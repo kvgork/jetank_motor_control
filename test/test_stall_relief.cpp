@@ -165,3 +165,107 @@ TEST(StallRelief, ArmWatchNeedsMoreThan15TicksAnd2Seconds)
   hold(s, 500, 520, t, 20);                // > 2.0 s
   EXPECT_TRUE(s.stalled());
 }
+
+// ---- MED-3: monotone relief while stalled --------------------------------
+
+TEST(StallRelief, OutwardPushWhileStalledDoesNotRatchetTheGoal)
+{
+  StallRelief s(gripper());
+  double t = hold(s, 215, 202, 0.0, 30);
+  ASSERT_TRUE(s.stalled());
+  ASSERT_EQ(s.goal_to_write(215, 202), 212);
+  // The jaw is pushed outward (away from the closing command) by 3 ticks:
+  // still within error_ticks of the stall position -> stall holds, goal does
+  // NOT follow outward.
+  t += 0.02;
+  s.on_sample(218, 202, t);
+  EXPECT_TRUE(s.stalled());
+  EXPECT_EQ(s.goal_to_write(218, 202), 212);
+  // Pushed beyond error_ticks past the stall position -> stall drops, the
+  // commanded goal is written again at full force.
+  t += 0.02;
+  s.on_sample(219, 202, t);
+  EXPECT_FALSE(s.stalled());
+  EXPECT_EQ(s.goal_to_write(219, 202), 202);
+}
+
+TEST(StallRelief, OutwardPushDropsStallWhenOpeningToo)
+{
+  StallRelief s(gripper());
+  double t = hold(s, 300, 330, 0.0, 30);  // opening stall
+  ASSERT_TRUE(s.stalled());
+  ASSERT_EQ(s.goal_to_write(300, 330), 303);
+  s.on_sample(297, 330, t + 0.02);        // pushed 3 away: holds, goal stays 303
+  EXPECT_TRUE(s.stalled());
+  EXPECT_EQ(s.goal_to_write(297, 330), 303);
+  s.on_sample(296, 330, t + 0.04);        // 4 away: drops
+  EXPECT_FALSE(s.stalled());
+  EXPECT_EQ(s.goal_to_write(296, 330), 330);
+}
+
+TEST(StallRelief, SlipTowardCommandedFollowsThenReleasesAndCommandedIsWritten)
+{
+  StallRelief s(gripper());
+  double t = hold(s, 215, 202, 0.0, 30);
+  ASSERT_TRUE(s.stalled());
+  t += 0.02;
+  s.on_sample(210, 202, t);  // slipped 5 toward the command
+  EXPECT_TRUE(s.stalled());
+  EXPECT_EQ(s.goal_to_write(210, 202), 207);
+  // a later outward nudge must not raise the goal above the lowest reached
+  t += 0.02;
+  s.on_sample(212, 202, t);
+  EXPECT_TRUE(s.stalled());
+  EXPECT_EQ(s.goal_to_write(212, 202), 207);
+  t += 0.02;
+  s.on_sample(204, 202, t);  // error 2 < error_ticks -> release
+  EXPECT_FALSE(s.stalled());
+  EXPECT_EQ(s.goal_to_write(204, 202), 202);
+}
+
+TEST(StallRelief, CommandChangeWithinErrorTicksKeepsTheStall)
+{
+  StallRelief s(gripper());
+  double t = hold(s, 215, 202, 0.0, 30);
+  ASSERT_TRUE(s.stalled());
+  s.on_sample(215, 205, t + 0.02);  // moved by exactly error_ticks (3)
+  EXPECT_TRUE(s.stalled());
+  EXPECT_EQ(s.goal_to_write(215, 205), 212);
+  s.on_sample(215, 206, t + 0.04);  // 4 from the stall command -> release
+  EXPECT_FALSE(s.stalled());
+}
+
+TEST(StallRelief, ReStallsAfterRelease)
+{
+  StallRelief s(gripper());
+  double t = hold(s, 215, 202, 0.0, 30);
+  ASSERT_TRUE(s.stalled());
+  s.on_sample(203, 202, t + 0.02);
+  ASSERT_FALSE(s.stalled());
+  t = hold(s, 230, 202, t + 0.02, 30);  // grabs something else
+  EXPECT_TRUE(s.stalled());
+  EXPECT_EQ(s.goal_to_write(230, 202), 227);
+}
+
+TEST(StallRelief, BoundaryErrorEqualToErrorTicksStallsErrorBelowDoesNot)
+{
+  StallRelief a(gripper());
+  hold(a, 205, 202, 0.0, 30);  // error == 3
+  EXPECT_TRUE(a.stalled());
+  StallRelief b(gripper());
+  hold(b, 204, 202, 0.0, 30);  // error == 2
+  EXPECT_FALSE(b.stalled());
+}
+
+TEST(StallRelief, NeverStallingGripperAlwaysWritesCommanded)
+{
+  StallRelief s(gripper());
+  double t = 0.0;
+  for (int k = 0; k < 200; ++k) {
+    t += 0.02;
+    const int present = 400 - k;  // keeps moving
+    s.on_sample(present, 100, t);
+    EXPECT_FALSE(s.stalled());
+    EXPECT_EQ(s.goal_to_write(present, 100), 100);
+  }
+}

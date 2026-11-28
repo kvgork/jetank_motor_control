@@ -1,12 +1,54 @@
 #ifndef JETANK_MOTOR_CONTROL__FEETECH_BUS_HPP_
 #define JETANK_MOTOR_CONTROL__FEETECH_BUS_HPP_
 
+#include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <string>
 #include <vector>
 
 namespace jetank_motor_control
 {
+
+/// Pure status-frame parser (no I/O, unit-tested in test_feetech_parse).
+///
+/// Scans buf[0..n) for a status frame `FF FF id LEN ERR params... CK` with
+/// LEN = expected_param_len + 2 and a valid checksum. The UART reflects our own
+/// TX, and for PING and 2-byte READs the echoed instruction frame has exactly
+/// the status-frame size and a valid checksum, so ANY candidate that is
+/// byte-identical to `last_tx` (at any offset, not just 0) is rejected as an
+/// echo. On success fills params and (optionally) *err and returns true.
+inline bool parse_status_frame(
+  const uint8_t * buf, size_t n, const std::vector<uint8_t> & last_tx, uint8_t id,
+  size_t expected_param_len, std::vector<uint8_t> & params, uint8_t * err = nullptr)
+{
+  const size_t status_len = expected_param_len + 6;
+  for (size_t i = 0; i + status_len <= n; ++i) {
+    if (buf[i] != 0xFF || buf[i + 1] != 0xFF || buf[i + 2] != id) {
+      continue;
+    }
+    if (buf[i + 3] != expected_param_len + 2) {
+      continue;
+    }
+    uint32_t sum = buf[i + 2] + buf[i + 3] + buf[i + 4];  // ID + LEN + ERR
+    for (size_t k = 0; k < expected_param_len; ++k) {
+      sum += buf[i + 5 + k];
+    }
+    if (static_cast<uint8_t>(~sum & 0xFF) != buf[i + 5 + expected_param_len]) {
+      continue;
+    }
+    // Echo of our own instruction frame (same size, valid checksum): not a reply.
+    if (last_tx.size() == status_len && std::equal(last_tx.begin(), last_tx.end(), buf + i)) {
+      continue;
+    }
+    if (err != nullptr) {
+      *err = buf[i + 4];
+    }
+    params.assign(buf + i + 5, buf + i + 5 + expected_param_len);
+    return true;
+  }
+  return false;
+}
 
 /// Minimal Feetech serial bus servo protocol (SCS / SCSCL family) over a POSIX
 /// termios serial port. No external SDK dependency.
@@ -78,7 +120,8 @@ public:
   bool write_goal_position(
     uint8_t id, uint16_t ticks, uint8_t * err = nullptr, bool * replied = nullptr);
 
-  /// Read the present position (raw ticks). Returns false on timeout/error.
+  /// Read the present position (raw ticks 0..1023). Returns false on timeout/error
+  /// or when the decoded value is out of range (> POSITION_MAX: a corrupt frame).
   bool read_present_position(uint8_t id, uint16_t & ticks, uint8_t * err = nullptr);
 
   /// Read the torque-enable register (40). Returns false on timeout/error.

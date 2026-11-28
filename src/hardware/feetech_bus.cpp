@@ -144,8 +144,8 @@ bool FeetechBus::recv_packet(
   // This half-duplex UART reflects our TX, so the reply may be preceded by an
   // echo of last_tx_. Accumulate bytes with a deadline and parse incrementally,
   // returning as soon as a valid status frame is found (so a present reply does
-  // not pay the full timeout). The echo is a valid instruction packet with the
-  // same id, so we skip a leading copy of last_tx_ before scanning.
+  // not pay the full timeout). The echo may itself look like a valid status frame
+  // (PING / 2-byte READ), so parse_status_frame rejects it at any offset.
   // rx_buf_ is a reusable member: clear() keeps its capacity, so the 50 Hz
   // path performs no per-transaction heap allocation once warm.
   std::vector<uint8_t> & buf = rx_buf_;
@@ -160,33 +160,10 @@ bool FeetechBus::recv_packet(
     if (r > 0) {
       buf.insert(buf.end(), tmp, tmp + r);
 
-      // Skip a leading TX echo if present.
-      size_t start = 0;
-      if (buf.size() >= last_tx_.size() &&
-        std::equal(last_tx_.begin(), last_tx_.end(), buf.begin()))
+      // Echo-safe frame sync (rejects our own TX at any offset).
+      if (parse_status_frame(
+          buf.data(), buf.size(), last_tx_, expected_id, expected_param_len, params, err))
       {
-        start = last_tx_.size();
-      }
-
-      // Frame-sync: scan for FF FF <id> <len> with a matching checksum.
-      for (size_t i = start; i + status_len <= buf.size(); ++i) {
-        if (buf[i] != 0xFF || buf[i + 1] != 0xFF || buf[i + 2] != expected_id) {
-          continue;
-        }
-        if (buf[i + 3] != expected_param_len + 2) {
-          continue;
-        }
-        uint32_t sum = buf[i + 2] + buf[i + 3] + buf[i + 4];  // ID + LEN + ERR
-        for (uint8_t k = 0; k < expected_param_len; ++k) {
-          sum += buf[i + 5 + k];
-        }
-        if (static_cast<uint8_t>(~sum & 0xFF) != buf[i + 5 + expected_param_len]) {
-          continue;
-        }
-        if (err != nullptr) {
-          *err = buf[i + 4];  // status ERR byte
-        }
-        params.assign(buf.begin() + i + 5, buf.begin() + i + 5 + expected_param_len);
         return true;
       }
     } else if (r < 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
@@ -290,7 +267,11 @@ bool FeetechBus::read_present_position(uint8_t id, uint16_t & ticks, uint8_t * e
   if (!read_register(id, REG_PRESENT_POSITION, 2, scratch_, err) || scratch_.size() != 2) {
     return false;
   }
-  ticks = static_cast<uint16_t>((scratch_[0] << 8) | scratch_[1]);  // SCS big-endian
+  const uint16_t raw = static_cast<uint16_t>((scratch_[0] << 8) | scratch_[1]);  // SCS BE
+  if (raw > POSITION_MAX) {
+    return false;  // out of the 10-bit range: corrupt/echoed frame, treat as a miss
+  }
+  ticks = raw;
   return true;
 }
 

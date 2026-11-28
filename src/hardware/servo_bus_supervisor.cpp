@@ -113,19 +113,39 @@ private:
 
   void try_switch()
   {
-    if (!fault_ || switched_ || switch_in_flight_) {
+    if (!fault_ || switched_) {
       return;
     }
+    const auto now = std::chrono::steady_clock::now();
+    if (switch_in_flight_) {
+      // The response callback is the only place in_flight is cleared; a lost
+      // response (controller_manager restart / dropped reply) would block the
+      // retry forever. After the request timeout + 1 s, drop the pending
+      // request and retry.
+      const auto limit = std::chrono::duration<double>(kSwitchTimeoutS + 1.0);
+      if (now - switch_sent_at_ < limit) {
+        return;
+      }
+      const auto pruned = client_->prune_pending_requests();
+      RCLCPP_WARN(
+        get_logger(), "switch_controller got no response in %.1f s, pruned %zu pending, retrying",
+        kSwitchTimeoutS + 1.0, pruned);
+      switch_in_flight_ = false;
+    }
     if (!client_->service_is_ready()) {
-      RCLCPP_WARN(get_logger(), "switch_controller not available yet, will retry");
+      if (now - last_unavailable_warn_ >= std::chrono::seconds(10)) {
+        last_unavailable_warn_ = now;
+        RCLCPP_WARN(get_logger(), "controller_manager not available yet, will retry");
+      }
       return;
     }
     auto req = std::make_shared<SwitchController::Request>();
     req->deactivate_controllers = controllers_;
     req->strictness = SwitchController::Request::BEST_EFFORT;
     req->activate_asap = false;
-    req->timeout = rclcpp::Duration::from_seconds(2.0);
+    req->timeout = rclcpp::Duration::from_seconds(kSwitchTimeoutS);
     switch_in_flight_ = true;
+    switch_sent_at_ = now;
     client_->async_send_request(
       req, [this](rclcpp::Client<SwitchController>::SharedFuture fut) {
         switch_in_flight_ = false;
@@ -144,6 +164,9 @@ private:
   bool fault_ = false;
   bool switched_ = false;
   bool switch_in_flight_ = false;
+  static constexpr double kSwitchTimeoutS = 2.0;
+  std::chrono::steady_clock::time_point switch_sent_at_{};
+  std::chrono::steady_clock::time_point last_unavailable_warn_{};
   bool delay_done_ = false;
   rclcpp::Publisher<std_msgs::msg::String>::SharedPtr estop_pub_;
   rclcpp::Client<SwitchController>::SharedPtr client_;

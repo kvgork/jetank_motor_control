@@ -42,6 +42,11 @@ public:
   hardware_interface::CallbackReturn on_init(
     const hardware_interface::HardwareInfo & info) override;
 
+  /// Refuses (ERROR) once a fault latched in this process: recovery requires a
+  /// process restart (launch relaunch), never an in-process reconfigure.
+  hardware_interface::CallbackReturn on_configure(
+    const rclcpp_lifecycle::State & previous_state) override;
+
   hardware_interface::CallbackReturn on_activate(
     const rclcpp_lifecycle::State & previous_state) override;
 
@@ -62,6 +67,9 @@ public:
     const rclcpp::Time & time, const rclcpp::Duration & period) override;
 
 private:
+  hardware_interface::return_type read_impl();
+  hardware_interface::return_type write_impl();
+
   /// A joint backed by a physical Feetech servo.
   struct ServoJoint
   {
@@ -99,6 +107,7 @@ private:
   void shutdown_bus();
   void publish_fault(bool fault);
   void publish_diagnostics(double now, bool fault);
+  void publish_diagnostics_impl(double now, bool fault);
 
   double rad_to_ticks(const ServoJoint & j, double rad) const;
   double ticks_to_rad(const ServoJoint & j, double ticks) const;
@@ -123,6 +132,7 @@ private:
 
   // Loss detection (pure state machine, steady-clock seconds).
   ServoHealth health_;
+  bool fault_latched_ = false;  // set by on_error from ACTIVE; cleared only by a process restart
   bool active_ = false;  // ACTIVE with the port open: detection runs only then
   HealthVerdict last_verdict_;
 

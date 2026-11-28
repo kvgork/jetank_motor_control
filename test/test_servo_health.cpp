@@ -227,3 +227,67 @@ TEST(ServoHealth, LoadDecodeSignMagnitude)
   EXPECT_NEAR(decode_servo_load_percent(0x0400 | 250), -25.0, 1e-9);
   EXPECT_NEAR(decode_servo_load_percent(1000), 100.0, 1e-9);
 }
+
+// ---- MED-5 ------------------------------------------------------------------
+
+TEST(ServoHealth, StartClearsTorqueLost)
+{
+  auto h = make();
+  h.on_read_miss(2);
+  h.on_torque_state(2, false);
+  ASSERT_TRUE(h.torque_lost(2));
+  EXPECT_EQ(h.evaluate(0.1).fault, HealthFault::TORQUE_LOST);
+  h.start(5.0);  // re-activation
+  EXPECT_FALSE(h.torque_lost(2));
+  EXPECT_FALSE(h.torque_check_pending(2));
+  EXPECT_TRUE(h.write_allowed(2));
+  EXPECT_EQ(h.evaluate(5.1).fault, HealthFault::NONE);
+}
+
+TEST(ServoHealth, PendingTorqueCheckWithFailingReg40ReadStillTripsSilent)
+{
+  auto h = make();
+  good_cycle(h, 0.02);
+  // From t=0.04 on, servo 3 answers position reads but its reg-40 read keeps
+  // failing: the driver counts that as a miss, so no on_read_ok is recorded.
+  h.on_read_miss(3);
+  double t = 0.02;
+  for (int k = 0; k < 49; ++k) {
+    t += 0.02;
+    for (std::size_t i = 0; i < 5; ++i) {
+      if (i != 3) {
+        h.on_read_ok(i, t);
+      }
+    }
+    h.on_read_miss(3);
+  }
+  EXPECT_TRUE(h.torque_check_pending(3));
+  EXPECT_FALSE(h.write_allowed(3));
+  EXPECT_EQ(h.evaluate(0.98).fault, HealthFault::NONE);  // 0.96 s silent
+  const HealthVerdict v = h.evaluate(1.05);              // 1.03 s silent
+  EXPECT_EQ(v.fault, HealthFault::SILENT);
+  EXPECT_EQ(v.servo, 3);
+}
+
+TEST(ServoHealth, TxFailureOnWriteRecoversAfterTorqueCheck)
+{
+  auto h = make();
+  good_cycle(h, 0.02);
+  h.on_write(1, false, false);  // local TX failure counts as a miss
+  EXPECT_EQ(h.miss_streak(1), 1u);
+  EXPECT_FALSE(h.write_allowed(1));
+  EXPECT_TRUE(h.torque_check_pending(1));
+  h.on_read_ok(1, 0.04);
+  h.on_torque_state(1, true);
+  EXPECT_TRUE(h.write_allowed(1));
+  EXPECT_EQ(h.miss_streak(1), 0u);
+  EXPECT_EQ(h.evaluate(0.05).fault, HealthFault::NONE);
+}
+
+TEST(ServoHealth, MissingWriteReplyIsNotAMiss)
+{
+  auto h = make();
+  h.on_write(1, true, false);
+  EXPECT_EQ(h.miss_streak(1), 0u);
+  EXPECT_TRUE(h.write_allowed(1));
+}

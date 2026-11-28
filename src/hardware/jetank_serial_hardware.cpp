@@ -258,14 +258,27 @@ void JetankSerialHardware::shutdown_bus()
 
 void JetankSerialHardware::publish_fault(bool fault)
 {
-  if (fault_pub_) {
-    std_msgs::msg::Bool msg;
-    msg.data = fault;
-    fault_pub_->publish(msg);
+  try {
+    if (fault_pub_) {
+      std_msgs::msg::Bool msg;
+      msg.data = fault;
+      fault_pub_->publish(msg);
+    }
+  } catch (...) {
+    // never let a publish failure escape into the controller_manager loop
   }
 }
 
 void JetankSerialHardware::publish_diagnostics(double now, bool fault)
+{
+  try {
+    publish_diagnostics_impl(now, fault);
+  } catch (...) {
+    // diagnostics are best effort; nothing may escape read()/on_error
+  }
+}
+
+void JetankSerialHardware::publish_diagnostics_impl(double now, bool fault)
 {
   if (!diag_pub_ || !diag_node_) {
     return;
@@ -334,10 +347,28 @@ void JetankSerialHardware::publish_diagnostics(double now, bool fault)
   diag_pub_->publish(arr);
 }
 
+hardware_interface::CallbackReturn JetankSerialHardware::on_configure(
+  const rclcpp_lifecycle::State & /*previous_state*/)
+{
+  if (fault_latched_) {
+    RCLCPP_ERROR(
+      rclcpp::get_logger(kLogger),
+      "servo bus faulted in this process — restart the launch");
+    return hardware_interface::CallbackReturn::ERROR;
+  }
+  return hardware_interface::CallbackReturn::SUCCESS;
+}
+
 hardware_interface::CallbackReturn JetankSerialHardware::on_activate(
   const rclcpp_lifecycle::State & /*previous_state*/)
 {
   active_ = false;
+  if (fault_latched_) {
+    RCLCPP_ERROR(
+      rclcpp::get_logger(kLogger),
+      "servo bus faulted in this process — restart the launch");
+    return hardware_interface::CallbackReturn::ERROR;
+  }
   if (!bus_.open(serial_port_, baud_rate_)) {
     RCLCPP_ERROR(
       rclcpp::get_logger(kLogger), "Failed to open serial port %s",
@@ -388,11 +419,29 @@ hardware_interface::CallbackReturn JetankSerialHardware::on_activate(
     }
   }
 
+  // Read back torque-enable (reg 40) of every servo: a torque-on write whose
+  // reply is optional must not leave the arm limp while we report ACTIVE.
+  for (auto & sj : servo_joints_) {
+    bool enabled = false;
+    if (!bus_.read_torque_enable(sj.id, enabled) || !enabled) {
+      RCLCPP_ERROR(
+        rclcpp::get_logger(kLogger),
+        "Servo id %u (%s): torque read-back after torque-on %s; aborting activation", sj.id,
+        sj.name.c_str(), enabled ? "failed" : "shows torque OFF");
+      shutdown_bus();
+      return hardware_interface::CallbackReturn::ERROR;
+    }
+  }
+
   for (std::size_t i = 0; i < servo_joints_.size(); ++i) {
     auto & sj = servo_joints_[i];
     const double rad = ticks_to_rad(sj, static_cast<double>(present[i]));
-    states_[sj.name]["position"] = rad;
-    commands_[sj.name]["position"] = rad;
+    if (sj.state_position != nullptr) {
+      *sj.state_position = rad;
+    }
+    if (sj.cmd_position != nullptr) {
+      *sj.cmd_position = rad;
+    }
     sj.prev_position = rad;
     sj.prev_ticks = present[i];
     sj.present_ticks = present[i];
@@ -427,28 +476,42 @@ hardware_interface::CallbackReturn JetankSerialHardware::on_deactivate(
 hardware_interface::CallbackReturn JetankSerialHardware::on_error(
   const rclcpp_lifecycle::State & previous_state)
 {
-  const bool from_active =
-    previous_state.id() == lifecycle_msgs::msg::State::PRIMARY_STATE_ACTIVE || active_;
-  const double now = steady_now();
-  active_ = false;
+  try {
+    const bool from_active =
+      previous_state.id() == lifecycle_msgs::msg::State::PRIMARY_STATE_ACTIVE || active_;
+    const double now = steady_now();
+    active_ = false;
+    if (from_active) {
+      // Process-lifetime latch: recovery requires a restart of the launch.
+      fault_latched_ = true;
+    }
 
-  // Latch the fault first: the bus work below can take tens of ms on a silent bus.
-  if (from_active) {
-    publish_fault(true);
-  }
-  for (std::size_t i = 0; i < servo_joints_.size(); ++i) {
+    // Latch the fault first: the bus work below can take tens of ms on a silent bus.
+    if (from_active) {
+      publish_fault(true);
+    }
+    for (std::size_t i = 0; i < servo_joints_.size(); ++i) {
+      RCLCPP_ERROR(
+        rclcpp::get_logger(kLogger),
+        "on_error: servo %u (%s) last seen %.2f s ago, miss streak %u",
+        servo_joints_[i].id, servo_joints_[i].name.c_str(), health_.age(i, now),
+        health_.miss_streak(i));
+    }
+    shutdown_bus();
+    if (from_active) {
+      publish_diagnostics(now, true);
+    }
     RCLCPP_ERROR(
-      rclcpp::get_logger(kLogger), "on_error: servo %u (%s) last seen %.2f s ago, miss streak %u",
-      servo_joints_[i].id, servo_joints_[i].name.c_str(), health_.age(i, now),
-      health_.miss_streak(i));
+      rclcpp::get_logger(kLogger), "Hardware error%s — torque-off attempted, port closed",
+      from_active ? " while ACTIVE (fault published, latched until process restart)" : "");
+  } catch (...) {
+    active_ = false;
+    fault_latched_ = true;
+    try {
+      shutdown_bus();
+    } catch (...) {
+    }
   }
-  shutdown_bus();
-  if (from_active) {
-    publish_diagnostics(now, true);
-  }
-  RCLCPP_ERROR(
-    rclcpp::get_logger(kLogger), "Hardware error%s — torque-off attempted, port closed",
-    from_active ? " while ACTIVE (fault published)" : "");
   return hardware_interface::CallbackReturn::SUCCESS;
 }
 
@@ -478,6 +541,27 @@ JetankSerialHardware::export_command_interfaces()
 
 hardware_interface::return_type JetankSerialHardware::read(
   const rclcpp::Time & /*time*/, const rclcpp::Duration & /*period*/)
+{
+  try {
+    return read_impl();
+  } catch (...) {
+    // Nothing may escape into the controller_manager loop: report ERROR so the
+    // normal on_error path (torque-off, fault latch) runs.
+    return hardware_interface::return_type::ERROR;
+  }
+}
+
+hardware_interface::return_type JetankSerialHardware::write(
+  const rclcpp::Time & /*time*/, const rclcpp::Duration & /*period*/)
+{
+  try {
+    return write_impl();
+  } catch (...) {
+    return hardware_interface::return_type::ERROR;
+  }
+}
+
+hardware_interface::return_type JetankSerialHardware::read_impl()
 {
   if (active_ && bus_.is_open()) {
     const double now = steady_now();
@@ -564,6 +648,19 @@ hardware_interface::return_type JetankSerialHardware::read(
       } else {
         sj.telem_valid = false;
       }
+      // Torque watch (once per servo per second): reg 40 == 0 is a servo reset
+      // even without a preceding miss. A failed read here is not a loss signal.
+      bool torque_on = true;
+      uint8_t terr = 0;
+      if (bus_.read_torque_enable(sj.id, torque_on, &terr)) {
+        health_.note_err(telem_next_, terr);
+        if (!torque_on) {
+          health_.on_torque_state(telem_next_, false);
+          RCLCPP_ERROR(
+            rclcpp::get_logger(kLogger), "Servo %u (%s): torque register reads 0 (servo reset?)",
+            sj.id, sj.name.c_str());
+        }
+      }
       telem_next_ = (telem_next_ + 1) % servo_joints_.size();
     }
 
@@ -608,8 +705,7 @@ hardware_interface::return_type JetankSerialHardware::read(
   return hardware_interface::return_type::OK;
 }
 
-hardware_interface::return_type JetankSerialHardware::write(
-  const rclcpp::Time & /*time*/, const rclcpp::Duration & /*period*/)
+hardware_interface::return_type JetankSerialHardware::write_impl()
 {
   if (!active_ || !bus_.is_open()) {
     return hardware_interface::return_type::OK;
