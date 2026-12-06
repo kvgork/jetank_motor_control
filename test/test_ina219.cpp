@@ -44,3 +44,54 @@ TEST(Ina219, MedianIgnoresNonFiniteSamples)
   EXPECT_TRUE(std::isnan(median_finite({})));
   EXPECT_TRUE(std::isnan(median_finite({std::nan(""), std::nan("")})));
 }
+
+TEST(Ina219, CurrentFromShunt)
+{
+  EXPECT_NEAR(ina219_current_a(1.0, 0.1), 0.01, 1e-12);
+  EXPECT_NEAR(ina219_current_a(-0.12, 0.1), -0.0012, 1e-12);
+  EXPECT_TRUE(std::isnan(ina219_current_a(std::nan(""), 0.1)));
+  EXPECT_TRUE(std::isnan(ina219_current_a(1.0, std::nan(""))));
+  EXPECT_TRUE(std::isnan(ina219_current_a(1.0, 0.0)));
+  EXPECT_TRUE(std::isnan(ina219_current_a(1.0, -0.1)));
+}
+
+TEST(Ina219, ClassifyCharge)
+{
+  EXPECT_EQ(classify_charge(1.0, 0, 0.05), ChargeState::kUnknown);
+  EXPECT_EQ(classify_charge(1.0, 1, 0.05), ChargeState::kCharging);
+  EXPECT_EQ(classify_charge(-1.0, 1, 0.05), ChargeState::kDischarging);
+  EXPECT_EQ(classify_charge(1.0, -1, 0.05), ChargeState::kDischarging);
+  EXPECT_EQ(classify_charge(-1.0, -1, 0.05), ChargeState::kCharging);
+  EXPECT_EQ(classify_charge(0.05, 1, 0.05), ChargeState::kUnknown);
+  EXPECT_EQ(classify_charge(-0.05, 1, 0.05), ChargeState::kUnknown);
+  EXPECT_EQ(classify_charge(0.01, 1, 0.0), ChargeState::kCharging);
+  EXPECT_EQ(classify_charge(0.0, 1, 0.0), ChargeState::kUnknown);
+  EXPECT_EQ(classify_charge(std::nan(""), 1, 0.05), ChargeState::kUnknown);
+  EXPECT_EQ(classify_charge(1.0, 1, std::nan("")), ChargeState::kUnknown);
+  EXPECT_EQ(classify_charge(1.0, 1, -0.05), ChargeState::kUnknown);
+}
+
+TEST(Ina219, ChargeDebounce)
+{
+  const ChargeState C = ChargeState::kCharging;
+  const ChargeState D = ChargeState::kDischarging;
+  const ChargeState U = ChargeState::kUnknown;
+  ChargeDebounce a;
+  EXPECT_EQ(a.out, U);
+  EXPECT_EQ(a.update(C), U);
+  EXPECT_EQ(a.update(C), U);
+  EXPECT_EQ(a.update(C), C);
+
+  ChargeDebounce b;
+  for (ChargeState s : {C, C, D, C, C}) {
+    EXPECT_EQ(b.update(s), U);
+  }
+
+  ChargeDebounce c;
+  c.update(C);
+  c.update(C);
+  c.update(C);
+  EXPECT_EQ(c.update(U), C);
+  EXPECT_EQ(c.update(U), C);
+  EXPECT_EQ(c.update(U), U);
+}

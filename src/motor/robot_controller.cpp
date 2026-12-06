@@ -2,6 +2,7 @@
 #include <geometry_msgs/msg/twist.hpp>
 #include <geometry_msgs/msg/transform_stamped.hpp>
 #include <nav_msgs/msg/odometry.hpp>
+#include <sensor_msgs/msg/imu.hpp>
 #include <sensor_msgs/msg/battery_state.hpp>
 #include <std_msgs/msg/float32_multi_array.hpp>
 #include <std_msgs/msg/string.hpp>
@@ -19,6 +20,7 @@
 #include "jetank_motor_control/cmd_sanitize.hpp"
 #include "jetank_motor_control/duty_map.hpp"
 #include "jetank_motor_control/ina219.hpp"
+#include "jetank_motor_control/odom_yaw.hpp"
 
 namespace
 {
@@ -37,6 +39,12 @@ constexpr int kReportEveryTicks = 5;                         // applied_duty at 
 // median. A sample is one short I2C transaction, so no tick ever sleeps.
 constexpr int kBatteryCycleTicks = 50;
 constexpr int kBatterySamples = 5;
+
+// Steady-clock seconds: the time base of OdomYaw.
+double steadySeconds()
+{
+  return std::chrono::duration<double>(SteadyClock::now().time_since_epoch()).count();
+}
 }  // namespace
 
 class RobotController : public rclcpp::Node
@@ -76,6 +84,15 @@ public:
     this->declare_parameter<std::string>("odom_frame", "odom");
     this->declare_parameter<std::string>("base_frame", "base_footprint");
     this->declare_parameter<double>("odom_rate", 30.0);
+    // Yaw rate of the odometry from the IMU gyro (falls back to the commanded
+    // yaw rate whenever the IMU is missing, stale or not yet calibrated).
+    this->declare_parameter<bool>("use_imu_yaw", true);
+    this->declare_parameter<std::string>("imu_topic", "/imu/data_raw");
+    this->declare_parameter<double>("imu_stale_timeout", 0.2);
+    // Battery current / charging status (INA219 shunt).
+    this->declare_parameter<double>("ina219_shunt_ohms", 0.1);  // UNVERIFIED
+    this->declare_parameter<int>("ina219_charge_sign", 0);      // 0 = not configured
+    this->declare_parameter<double>("charge_current_threshold_a", 0.05);
 
     // Get parameters
     int left_motor = this->get_parameter("left_motor").as_int();
@@ -127,6 +144,32 @@ public:
     double odom_rate = this->get_parameter("odom_rate").as_double();
     if (!std::isfinite(odom_rate) || odom_rate < 1.0 || odom_rate > 200.0) {
       odom_rate = bad("odom_rate (must be finite, 1-200)", odom_rate, 30.0);
+    }
+    use_imu_yaw_ = this->get_parameter("use_imu_yaw").as_bool();
+    imu_topic_ = this->get_parameter("imu_topic").as_string();
+    double imu_stale_timeout = this->get_parameter("imu_stale_timeout").as_double();
+    if (!std::isfinite(imu_stale_timeout) || imu_stale_timeout <= 0.0 || imu_stale_timeout > 5.0) {
+      imu_stale_timeout = bad("imu_stale_timeout (must be finite, 0-5 s)", imu_stale_timeout, 0.2);
+    }
+    jetank_motor_control::OdomYawParams yaw_params;
+    yaw_params.stale_timeout_s = imu_stale_timeout;
+    odom_yaw_ = jetank_motor_control::OdomYaw(yaw_params);
+
+    ina219_shunt_ohms_ = this->get_parameter("ina219_shunt_ohms").as_double();
+    const int64_t charge_sign = this->get_parameter("ina219_charge_sign").as_int();
+    if (charge_sign == 1 || charge_sign == -1) {
+      charge_sign_ = static_cast<int>(charge_sign);
+    } else {
+      if (charge_sign != 0) {
+        RCLCPP_WARN(
+          this->get_logger(), "Invalid ina219_charge_sign=%ld (must be -1, 0 or 1), using 0",
+          static_cast<long>(charge_sign));
+      }
+      charge_sign_ = 0;
+    }
+    charge_threshold_a_ = this->get_parameter("charge_current_threshold_a").as_double();
+    if (!std::isfinite(charge_threshold_a_) || charge_threshold_a_ < 0.0) {
+      charge_threshold_a_ = bad("charge_current_threshold_a", charge_threshold_a_, 0.05);
     }
 
     // Alpha trim is applied by the duty map, so the Motors get the identity
@@ -189,6 +232,30 @@ public:
         this->get_logger(),
         "Open-loop odometry enabled (%s -> %s @ %.0f Hz). NOTE: drifts; no encoders.",
         odom_frame_.c_str(), base_frame_.c_str(), odom_rate);
+      if (use_imu_yaw_) {
+        try {
+          imu_subscription_ = this->create_subscription<sensor_msgs::msg::Imu>(
+            imu_topic_, rclcpp::SensorDataQoS(),
+            std::bind(&RobotController::imuCallback, this, std::placeholders::_1));
+        } catch (const std::exception & e) {
+          RCLCPP_ERROR(
+            this->get_logger(),
+            "Cannot subscribe to imu_topic '%s' (%s): use_imu_yaw disabled, odometry yaw "
+            "stays commanded", imu_topic_.c_str(), e.what());
+          use_imu_yaw_ = false;
+        }
+      }
+      if (use_imu_yaw_) {
+        RCLCPP_INFO(
+          this->get_logger(),
+          "use_imu_yaw=true: odometry yaw rate from the gyro on '%s' (calibrates at rest, "
+          "falls back to the commanded yaw rate until then)", imu_topic_.c_str());
+      } else {
+        RCLCPP_INFO(
+          this->get_logger(),
+          "use_imu_yaw=false: odometry yaw is the commanded yaw rate");
+      }
+      imu_start_ = steadySeconds();
     }
 
     RCLCPP_INFO(this->get_logger(), "Robot controller initialized");
@@ -375,6 +442,7 @@ private:
 
     if (!motors_ok_) {
       // No usable driver: write nothing, report zeros, hold odometry still.
+      odom_yaw_.setStationary(true, steadySeconds());
       cur_lin_vel_ = 0.0;
       cur_ang_vel_ = 0.0;
       last_left_value_ = 0.0;
@@ -411,6 +479,9 @@ private:
 
     last_left_value_ = left_duty;
     last_right_value_ = right_duty;
+    // "Stationary" is the applied duty (cur_*_vel_ reads zero during a kick or
+    // a floored track although the motors are driven).
+    odom_yaw_.setStationary(left_duty == 0.0 && right_duty == 0.0, steadySeconds());
 
     // Open-loop odometry integrates the desaturated command twist; a track
     // below its floor or in a kick contributes zero.
@@ -454,23 +525,42 @@ private:
     }
     const double v = ina_.readBusVolts();
     battery_samples_.push_back(jetank_motor_control::plausible_pack_volts(v));
+    shunt_samples_.push_back(ina_.readShuntMv());
     if (battery_ticks_ < kBatteryCycleTicks) {
       return;
     }
     battery_ticks_ = 0;
     const double volts = jetank_motor_control::median_finite(battery_samples_);
     battery_samples_.clear();
+    const double shunt_mv = jetank_motor_control::median_finite(shunt_samples_);
+    shunt_samples_.clear();
 
     const double nan = std::numeric_limits<double>::quiet_NaN();
+    using jetank_motor_control::ChargeState;
+    ChargeState charge = ChargeState::kUnknown;
+    double current = nan;
+    if (std::isfinite(volts)) {
+      // Raw sign: as measured. Once ina219_charge_sign is set (+-1), positive
+      // = charging, like sensor_msgs/BatteryState.
+      const double raw = jetank_motor_control::ina219_current_a(shunt_mv, ina219_shunt_ohms_);
+      current = (charge_sign_ != 0) ? charge_sign_ * raw : raw;
+      charge = jetank_motor_control::classify_charge(raw, charge_sign_, charge_threshold_a_);
+    }
+    charge = charge_debounce_.update(charge);
     sensor_msgs::msg::BatteryState m;
     m.header.stamp = this->get_clock()->now();
     m.voltage = static_cast<float>(volts);
-    m.current = static_cast<float>(nan);
+    m.current = static_cast<float>(current);
     m.charge = static_cast<float>(nan);
     m.capacity = static_cast<float>(nan);
     m.design_capacity = static_cast<float>(nan);
     m.percentage = static_cast<float>(nan);
     m.power_supply_status = sensor_msgs::msg::BatteryState::POWER_SUPPLY_STATUS_UNKNOWN;
+    if (std::isfinite(volts) && charge == ChargeState::kCharging) {
+      m.power_supply_status = sensor_msgs::msg::BatteryState::POWER_SUPPLY_STATUS_CHARGING;
+    } else if (std::isfinite(volts) && charge == ChargeState::kDischarging) {
+      m.power_supply_status = sensor_msgs::msg::BatteryState::POWER_SUPPLY_STATUS_DISCHARGING;
+    }
     m.power_supply_health = sensor_msgs::msg::BatteryState::POWER_SUPPLY_HEALTH_UNKNOWN;
     m.power_supply_technology = sensor_msgs::msg::BatteryState::POWER_SUPPLY_TECHNOLOGY_UNKNOWN;
     m.present = std::isfinite(volts);
@@ -494,13 +584,21 @@ private:
       dt = 0.0;  // skip integration on stalls / first tick
     }
 
-    // Integrate the commanded body velocity with the midpoint heading
+    // Yaw rate: gyro when calibrated and fresh, else the commanded one. Linear
+    // velocity stays commanded.
+    jetank_motor_control::YawRate yr{cur_ang_vel_, false};
+    if (use_imu_yaw_) {
+      yr = odom_yaw_.takeYawRate(yr.rate, steadySeconds());
+    }
+    imuDiagnostics(yr.from_imu);
+
+    // Integrate the body velocity with the midpoint heading
     // (theta + w*dt/2): second-order accurate on arcs, not exact (the chord of
     // the arc is slightly shorter than v*dt).
-    const double theta_mid = theta_ + 0.5 * cur_ang_vel_ * dt;
+    const double theta_mid = theta_ + 0.5 * yr.rate * dt;
     x_ += cur_lin_vel_ * std::cos(theta_mid) * dt;
     y_ += cur_lin_vel_ * std::sin(theta_mid) * dt;
-    theta_ += cur_ang_vel_ * dt;
+    theta_ += yr.rate * dt;
 
     tf2::Quaternion q;
     q.setRPY(0.0, 0.0, theta_);
@@ -516,7 +614,7 @@ private:
     odom.pose.pose.orientation.z = q.z();
     odom.pose.pose.orientation.w = q.w();
     odom.twist.twist.linear.x = cur_lin_vel_;
-    odom.twist.twist.angular.z = cur_ang_vel_;
+    odom.twist.twist.angular.z = yr.rate;
     // Loose covariance — this is dead-reckoning without encoders.
     odom.pose.covariance[0] = 0.05;
     odom.pose.covariance[7] = 0.05;
@@ -533,6 +631,94 @@ private:
     tf.transform.translation.y = y_;
     tf.transform.rotation = odom.pose.pose.orientation;
     tf_broadcaster_->sendTransform(tf);
+  }
+
+  void imuCallback(const sensor_msgs::msg::Imu::SharedPtr msg)
+  {
+    const double t = steadySeconds();
+    const auto & w = msg->angular_velocity;
+    const auto & a = msg->linear_acceleration;
+    if (!std::isfinite(w.x) || !std::isfinite(w.y) || !std::isfinite(w.z) ||
+      !std::isfinite(a.x) || !std::isfinite(a.y) || !std::isfinite(a.z))
+    {
+      return;  // counted as no sample, so the "no IMU samples" warning still fires
+    }
+    if (imu_samples_++ == 0) {
+      imu_first_sample_ = t;
+    }
+    odom_yaw_.addSample({w.x, w.y, w.z}, {a.x, a.y, a.z}, t);
+  }
+
+  // Throttled log lines about the IMU yaw source; called from publishOdometry.
+  void imuDiagnostics(bool from_imu)
+  {
+    if (!use_imu_yaw_) {
+      return;
+    }
+    const double t = steadySeconds();
+
+    // Yaw-source change: at most one line per 5 s (a suppressed change is
+    // logged later if it still differs).
+    if (from_imu != yaw_from_imu_ && t - last_source_log_ >= 5.0) {
+      yaw_from_imu_ = from_imu;
+      last_source_log_ = t;
+      if (from_imu) {
+        RCLCPP_INFO(this->get_logger(), "Odometry yaw source: IMU gyro");
+      } else {
+        RCLCPP_WARN(
+          this->get_logger(),
+          "Odometry yaw source: commanded yaw rate (IMU missing, stale or not calibrated)");
+      }
+    }
+
+    if (imu_samples_ == 0) {
+      if (!imu_missing_logged_ && t - imu_start_ >= 5.0) {
+        imu_missing_logged_ = true;
+        RCLCPP_WARN(
+          this->get_logger(), "No IMU sample on '%s' 5 s after start: odometry yaw is commanded",
+          imu_topic_.c_str());
+      }
+      return;
+    }
+
+    if (!odom_yaw_.calibrated()) {
+      if (t - imu_first_sample_ >= 10.0) {
+        RCLCPP_WARN_THROTTLE(
+          this->get_logger(), *this->get_clock(), 30000,
+          "IMU samples arrive but the gyro is not calibrated (needs the robot still, accel "
+          "8.5-11 m/s^2); last window max gyro std %.4f rad/s",
+          odom_yaw_.lastWindowMaxStd());
+      }
+      return;
+    }
+
+    const auto b = odom_yaw_.bias();
+    const auto u = odom_yaw_.up();
+    const int recals = odom_yaw_.recalibrations();
+    if (!imu_calib_logged_ || recals != logged_recals_) {
+      RCLCPP_INFO(
+        this->get_logger(),
+        "IMU %s: bias (%.3f, %.3f, %.3f) rad/s, up (%.3f, %.3f, %.3f), recalibrations=%d",
+        imu_calib_logged_ ? "recalibrated (swap)" : "calibrated", b.x, b.y, b.z, u.x, u.y, u.z,
+        recals);
+      imu_calib_logged_ = true;
+      logged_recals_ = recals;
+      logged_bias_ = b;
+      last_bias_log_ = t;
+    } else if (t - last_bias_log_ >= 60.0) {
+      const double moved = std::sqrt(
+        (b.x - logged_bias_.x) * (b.x - logged_bias_.x) +
+        (b.y - logged_bias_.y) * (b.y - logged_bias_.y) +
+        (b.z - logged_bias_.z) * (b.z - logged_bias_.z));
+      if (moved > 0.005) {
+        RCLCPP_INFO(
+          this->get_logger(),
+          "IMU gyro bias moved by %.4f rad/s: now (%.3f, %.3f, %.3f), recalibrations=%d",
+          moved, b.x, b.y, b.z, recals);
+        logged_bias_ = b;
+        last_bias_log_ = t;
+      }
+    }
   }
 
   void publishStatus()
@@ -604,6 +790,11 @@ private:
   jetank_motor_control::Ina219 ina_;
   int battery_ticks_ = 0;
   std::vector<double> battery_samples_;
+  std::vector<double> shunt_samples_;
+  jetank_motor_control::ChargeDebounce charge_debounce_;
+  double ina219_shunt_ohms_ = 0.1;
+  int charge_sign_ = 0;
+  double charge_threshold_a_ = 0.05;
 
   // Open-loop odometry state.
   bool publish_odom_ = true;
@@ -612,6 +803,22 @@ private:
   double x_ = 0.0, y_ = 0.0, theta_ = 0.0;
   double cur_lin_vel_ = 0.0, cur_ang_vel_ = 0.0;
   SteadyTime last_odom_steady_{};
+
+  // IMU yaw state.
+  bool use_imu_yaw_ = true;
+  std::string imu_topic_ = "/imu/data_raw";
+  jetank_motor_control::OdomYaw odom_yaw_;
+  rclcpp::Subscription<sensor_msgs::msg::Imu>::SharedPtr imu_subscription_;
+  uint64_t imu_samples_ = 0;
+  double imu_start_ = 0.0;
+  double imu_first_sample_ = 0.0;
+  bool imu_missing_logged_ = false;
+  bool yaw_from_imu_ = false;
+  double last_source_log_ = -1e9;
+  bool imu_calib_logged_ = false;
+  int logged_recals_ = 0;
+  jetank_motor_control::Vec3 logged_bias_{0.0, 0.0, 0.0};
+  double last_bias_log_ = 0.0;
 };
 
 int main(int argc, char * argv[])

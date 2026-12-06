@@ -67,6 +67,60 @@ inline double median_finite(std::vector<double> samples)
   return (n % 2 == 1) ? samples[n / 2] : 0.5 * (samples[n / 2 - 1] + samples[n / 2]);
 }
 
+// Current in amperes from the shunt voltage [mV] and the shunt resistance [ohm].
+// NaN when either is non-finite or the resistance is not positive.
+inline double ina219_current_a(double shunt_mv, double shunt_ohms)
+{
+  if (!std::isfinite(shunt_mv) || !std::isfinite(shunt_ohms) || shunt_ohms <= 0.0) {
+    return std::numeric_limits<double>::quiet_NaN();
+  }
+  return shunt_mv * 1e-3 / shunt_ohms;
+}
+
+enum class ChargeState {kUnknown, kCharging, kDischarging};
+
+// Charging when charge_sign * current_a is above the threshold, discharging
+// when below -threshold, unknown otherwise (equality included) and whenever an
+// input is unusable (charge_sign not +-1 means "not configured").
+inline ChargeState classify_charge(double current_a, int charge_sign, double threshold_a)
+{
+  if (!std::isfinite(current_a) || (charge_sign != 1 && charge_sign != -1) ||
+    !std::isfinite(threshold_a) || threshold_a < 0.0)
+  {
+    return ChargeState::kUnknown;
+  }
+  const double c = charge_sign * current_a;
+  if (c > threshold_a) {
+    return ChargeState::kCharging;
+  }
+  if (c < -threshold_a) {
+    return ChargeState::kDischarging;
+  }
+  return ChargeState::kUnknown;
+}
+
+// Switches the output only after 3 consecutive identical inputs.
+struct ChargeDebounce
+{
+  ChargeState update(ChargeState s)
+  {
+    if (s == candidate) {
+      ++count;
+    } else {
+      candidate = s;
+      count = 1;
+    }
+    if (count >= 3) {
+      out = s;
+    }
+    return out;
+  }
+
+  ChargeState out = ChargeState::kUnknown;
+  ChargeState candidate = ChargeState::kUnknown;
+  int count = 0;
+};
+
 class Ina219
 {
 public:

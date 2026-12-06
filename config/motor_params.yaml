@@ -36,3 +36,19 @@ robot_controller:
     max_duty: 0.8
     # PCA9685 PWM frequency [Hz]; clamped to 24-1526 (1600 -> prescale 3, 1526 Hz)
     pwm_frequency: 1600
+
+    # --- IMU yaw for odometry ----------------------------------------------
+    # Odometry yaw rate from the IMU gyro instead of the commanded yaw rate
+    # (falls back to commanded while the IMU is missing/stale/uncalibrated).
+    # Set false to roll back (e.g. mobile-grasp while the arm moves the IMU).
+    use_imu_yaw: true
+    imu_topic: /imu/data_raw
+    imu_stale_timeout: 0.2         # s without a valid IMU sample -> commanded yaw (0-5)
+
+    # --- Battery current / charging status (INA219 shunt) -------------------
+    ina219_shunt_ohms: 0.1         # UNVERIFIED shunt resistance [ohm]
+    # 0 = not configured: status stays UNKNOWN and the published current keeps
+    # the raw (uncalibrated) sign. Set +1/-1 after the plug-in test so that
+    # charging reads positive.
+    ina219_charge_sign: 0
+    charge_current_threshold_a: 0.05  # |current| above this decides charging/discharging

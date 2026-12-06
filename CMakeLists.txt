@@ -124,6 +124,9 @@ if(BUILD_TESTING)
 
   ament_add_gtest(test_ina219 test/test_ina219.cpp)
   target_include_directories(test_ina219 PRIVATE include)
+
+  ament_add_gtest(test_odom_yaw test/test_odom_yaw.cpp)
+  target_include_directories(test_odom_yaw PRIVATE include)
 endif()
 
 ament_package()
