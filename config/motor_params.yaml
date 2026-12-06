@@ -37,6 +37,11 @@ robot_controller:
     # PCA9685 PWM frequency [Hz]; clamped to 24-1526 (1600 -> prescale 3, 1526 Hz)
     pwm_frequency: 1600
 
+    # Real / commanded distance for odometry only (driving unchanged). 0.11 from
+    # one ~1 m straight run on 2026-12-06 (odom read 9.14 m); replace with the
+    # F4 speed calibration.
+    odom_linear_scale: 0.11
+
     # --- IMU yaw for odometry ----------------------------------------------
     # Odometry yaw rate from the IMU gyro instead of the commanded yaw rate
     # (falls back to commanded while the IMU is missing/stale/uncalibrated).

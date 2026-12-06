@@ -84,6 +84,7 @@ public:
     this->declare_parameter<std::string>("odom_frame", "odom");
     this->declare_parameter<std::string>("base_frame", "base_footprint");
     this->declare_parameter<double>("odom_rate", 30.0);
+    this->declare_parameter<double>("odom_linear_scale", 1.0);
     // Yaw rate of the odometry from the IMU gyro (falls back to the commanded
     // yaw rate whenever the IMU is missing, stale or not yet calibrated).
     this->declare_parameter<bool>("use_imu_yaw", true);
@@ -144,6 +145,10 @@ public:
     double odom_rate = this->get_parameter("odom_rate").as_double();
     if (!std::isfinite(odom_rate) || odom_rate < 1.0 || odom_rate > 200.0) {
       odom_rate = bad("odom_rate (must be finite, 1-200)", odom_rate, 30.0);
+    }
+    odom_linear_scale_ = this->get_parameter("odom_linear_scale").as_double();
+    if (!std::isfinite(odom_linear_scale_) || odom_linear_scale_ <= 0.0 || odom_linear_scale_ > 10.0) {
+      odom_linear_scale_ = bad("odom_linear_scale (must be finite, 0-10)", odom_linear_scale_, 1.0);
     }
     use_imu_yaw_ = this->get_parameter("use_imu_yaw").as_bool();
     imu_topic_ = this->get_parameter("imu_topic").as_string();
@@ -585,7 +590,8 @@ private:
     }
 
     // Yaw rate: gyro when calibrated and fresh, else the commanded one. Linear
-    // velocity stays commanded.
+    // velocity stays commanded, scaled by the measured real/commanded ratio.
+    const double lin = cur_lin_vel_ * odom_linear_scale_;
     jetank_motor_control::YawRate yr{cur_ang_vel_, false};
     if (use_imu_yaw_) {
       yr = odom_yaw_.takeYawRate(yr.rate, steadySeconds());
@@ -596,8 +602,8 @@ private:
     // (theta + w*dt/2): second-order accurate on arcs, not exact (the chord of
     // the arc is slightly shorter than v*dt).
     const double theta_mid = theta_ + 0.5 * yr.rate * dt;
-    x_ += cur_lin_vel_ * std::cos(theta_mid) * dt;
-    y_ += cur_lin_vel_ * std::sin(theta_mid) * dt;
+    x_ += lin * std::cos(theta_mid) * dt;
+    y_ += lin * std::sin(theta_mid) * dt;
     theta_ += yr.rate * dt;
 
     tf2::Quaternion q;
@@ -613,7 +619,7 @@ private:
     odom.pose.pose.orientation.y = q.y();
     odom.pose.pose.orientation.z = q.z();
     odom.pose.pose.orientation.w = q.w();
-    odom.twist.twist.linear.x = cur_lin_vel_;
+    odom.twist.twist.linear.x = lin;
     odom.twist.twist.angular.z = yr.rate;
     // Loose covariance — this is dead-reckoning without encoders.
     odom.pose.covariance[0] = 0.05;
@@ -802,6 +808,7 @@ private:
   std::string base_frame_ = "base_footprint";
   double x_ = 0.0, y_ = 0.0, theta_ = 0.0;
   double cur_lin_vel_ = 0.0, cur_ang_vel_ = 0.0;
+  double odom_linear_scale_ = 1.0;
   SteadyTime last_odom_steady_{};
 
   // IMU yaw state.
