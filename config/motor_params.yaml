@@ -15,16 +15,19 @@ robot_controller:
     right_motor_alpha: 1.0
     right_motor_beta: 0.0
 
-    track_width: 0.11
-    max_linear_velocity: 1.0
-    max_angular_velocity: 2.0
+    # Calibrated 2026-12-18 by tools/base_calib.py (pack 12.59 V, floor):
+    # ~/jetank_checks/base-calib-20261218-154000.json. track_width is the
+    # effective spin width (tracks skid), not the geometric 0.11 m.
+    track_width: 0.252
+    max_linear_velocity: 0.062     # speed at 100 % duty (map scale); real top 0.049 at max_duty
+    max_angular_velocity: 0.392    # real top spin at max_duty
 
     # --- Duty map / minimum-duty parameters (F2.2) -------------------------
     # Defaults reproduce the behaviour before F2. See
     # include/jetank_motor_control/duty_map.hpp for the frozen contract.
     # Duty intercept i per mode: duty = sign * (i + (1 - i) * |v| / max_linear_velocity)
-    duty_intercept_straight: 0.3   # first guess 2026-11-28: right track needs > 25 %
-    duty_intercept_spin: 0.5       # first guess 2026-11-28: turning in place needs much more
+    duty_intercept_straight: 0.046  # fitted on duties 0.45-0.75; below 0.45 not measured
+    duty_intercept_spin: 0.036      # fitted on duties 0.6-0.8
     # Wheel speed [m/s] below which a track is switched off (sustained floor, F4)
     min_wheel_speed_straight: 0.0
     min_wheel_speed_spin: 0.0
@@ -37,10 +40,9 @@ robot_controller:
     # PCA9685 PWM frequency [Hz]; clamped to 24-1526 (1600 -> prescale 3, 1526 Hz)
     pwm_frequency: 1600
 
-    # Real / commanded distance for odometry only (driving unchanged). 0.11 from
-    # one ~1 m straight run on 2026-12-06 (odom read 9.14 m); replace with the
-    # F4 speed calibration.
-    odom_linear_scale: 0.11
+    # Real / commanded distance for odometry only. 1.0 since the 2026-12-18
+    # calibration (commands now mean real m/s).
+    odom_linear_scale: 1.0
 
     # --- IMU yaw for odometry ----------------------------------------------
     # Odometry yaw rate from the IMU gyro instead of the commanded yaw rate
