@@ -163,7 +163,7 @@
       <joint name="gripper_left_joint">
         <command_interface name="position">
           <param name="min">0.0</param>
-          <param name="max">0.04</param>
+          <param name="max">0.035</param>  <!-- 0.04 = tick 437 = mechanical end stop; suspected cause of the servo-rail dropout 2026-12-20 -->
         </command_interface>
         <state_interface name="position"/>
         <state_interface name="velocity"/>
