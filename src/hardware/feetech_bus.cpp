@@ -5,6 +5,7 @@
 #include <termios.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cassert>
 #include <cerrno>
 #include <chrono>
@@ -260,6 +261,18 @@ bool FeetechBus::write_goal_position(uint8_t id, uint16_t ticks, uint8_t * err, 
     static_cast<uint8_t>((ticks >> 8) & 0xFF),
     static_cast<uint8_t>(ticks & 0xFF)};
   return write_register(id, REG_GOAL_POSITION, data, sizeof(data), err, replied);
+}
+
+bool FeetechBus::set_goal_speed(uint8_t id, uint16_t speed)
+{
+  const auto want = goal_speed_bytes(speed);
+  if (!write_register(id, REG_GOAL_TIME, want.data(), want.size(), nullptr, nullptr)) {
+    return false;
+  }
+  if (!read_register(id, REG_GOAL_TIME, 4, scratch_, nullptr) || scratch_.size() != 4) {
+    return false;
+  }
+  return std::equal(want.begin(), want.end(), scratch_.begin());
 }
 
 bool FeetechBus::read_present_position(uint8_t id, uint16_t & ticks, uint8_t * err)

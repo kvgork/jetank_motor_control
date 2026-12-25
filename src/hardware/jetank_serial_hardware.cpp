@@ -138,6 +138,10 @@ hardware_interface::CallbackReturn JetankSerialHardware::on_init(
     sj.offset_ticks = get_param("offset", sj.offset_ticks);
     sj.direction = get_param("direction", sj.direction);
     sj.ticks_per_rad = get_param("ticks_per_rad", sj.ticks_per_rad);
+    // Goal speed limit (0 / absent = full speed). Gripper only today: a full-speed
+    // stroke of servo 4 collapsed the whole servo rail (2026-12-23).
+    sj.goal_speed = static_cast<uint16_t>(
+      std::clamp(std::lround(get_param("goal_speed", 0.0)), 0L, 1000L));
 
     // F3.3 tracking stall relief (0 / absent = off) and its trigger; F3.6 arm
     // stall watch (flag only). These params are read ONLY here.
@@ -405,6 +409,16 @@ hardware_interface::CallbackReturn JetankSerialHardware::on_activate(
       RCLCPP_ERROR(
         rclcpp::get_logger(kLogger), "Servo id %u (%s): goal write failed (TX)", sj.id,
         sj.name.c_str());
+      shutdown_bus();
+      return hardware_interface::CallbackReturn::ERROR;
+    }
+  }
+  for (auto & sj : servo_joints_) {
+    if (sj.goal_speed > 0 && !bus_.set_goal_speed(sj.id, sj.goal_speed)) {
+      RCLCPP_ERROR(
+        rclcpp::get_logger(kLogger),
+        "Servo id %u (%s): goal speed %u write/read-back failed; aborting activation",
+        sj.id, sj.name.c_str(), sj.goal_speed);
       shutdown_bus();
       return hardware_interface::CallbackReturn::ERROR;
     }

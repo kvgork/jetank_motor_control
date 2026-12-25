@@ -163,7 +163,7 @@
       <joint name="gripper_left_joint">
         <command_interface name="position">
           <param name="min">0.0</param>
-          <param name="max">0.035</param>  <!-- 0.04 = tick 437 = mechanical end stop; suspected cause of the servo-rail dropout 2026-12-20 -->
+          <param name="max">0.035</param>  <!-- 0.035 = tick 408; real open stop = tick 462 (measured 2026-12-23) -->
         </command_interface>
         <state_interface name="position"/>
         <state_interface name="velocity"/>
@@ -181,6 +181,9 @@
         <param name="offset">202</param>
         <param name="ticks_per_rad">5875</param>
         <param name="direction">1</param>
+        <!-- Goal speed (regs 46-47, written at activate; 0 = full speed). A full-speed
+             140-tick stroke killed the servo rail 2026-12-23; 100/200/300 passed 2026-12-25. -->
+        <param name="goal_speed">200</param>
         <!-- F3.3 tracking stall relief (JetankSerialHardware only; 0 / absent =
              off). While the jaw has a goal error >= stall_error_ticks and has
              not moved for stall_time_s, the driver writes goal = present -/+

@@ -151,3 +151,15 @@ TEST(FeetechParse, RealReplyWithPositionAboveMaxIsStillParsedAsFrame)
   EXPECT_TRUE(parse(frame(3, 0x00, {0x28, 0x00}), kReadTx, 3, 2, p));
   EXPECT_GT(static_cast<uint16_t>((p[0] << 8) | p[1]), FeetechBus::POSITION_MAX);
 }
+
+TEST(GoalSpeedBytes, GoalTimeZeroThenSpeedBigEndian)
+{
+  const auto b = jetank_motor_control::goal_speed_bytes(200);
+  EXPECT_EQ(b[0], 0);
+  EXPECT_EQ(b[1], 0);
+  EXPECT_EQ(b[2], 0x00);
+  EXPECT_EQ(b[3], 0xC8);
+  const auto c = jetank_motor_control::goal_speed_bytes(0x0123);
+  EXPECT_EQ(c[2], 0x01);
+  EXPECT_EQ(c[3], 0x23);
+}

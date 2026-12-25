@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <array>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -68,6 +69,12 @@ inline bool parse_status_frame(
 /// This UART (Jetson /dev/ttyTHS1) reflects the TX bytes on the shared
 /// half-duplex line, so recv_packet strips the echo and frame-syncs on a valid
 /// status packet rather than trusting a fixed-offset read.
+/// Bytes for registers 44..47: goal time 0, goal speed big-endian (SCS).
+inline std::array<uint8_t, 4> goal_speed_bytes(uint16_t speed)
+{
+  return {0, 0, static_cast<uint8_t>((speed >> 8) & 0xFF), static_cast<uint8_t>(speed & 0xFF)};
+}
+
 class FeetechBus
 {
 public:
@@ -120,6 +127,11 @@ public:
   bool write_goal_position(
     uint8_t id, uint16_t ticks, uint8_t * err = nullptr, bool * replied = nullptr);
 
+  /// Write goal time 0 + goal speed (regs 44..47, RAM, lost on a servo power
+  /// cycle) and verify by read-back. 0 = full speed. Returns false on TX
+  /// failure, no reply or a read-back mismatch.
+  bool set_goal_speed(uint8_t id, uint16_t speed);
+
   /// Read the present position (raw ticks 0..1023). Returns false on timeout/error
   /// or when the decoded value is out of range (> POSITION_MAX: a corrupt frame).
   bool read_present_position(uint8_t id, uint16_t & ticks, uint8_t * err = nullptr);
@@ -135,6 +147,7 @@ public:
   {
     REG_TORQUE_ENABLE = 40,    // 0x28
     REG_GOAL_POSITION = 42,    // 0x2A (2 bytes, BIG-endian on SCS)
+    REG_GOAL_TIME = 44,        // 0x2C (2 bytes BE); 46..47 = goal speed (verified 2026-12-25)
     REG_PRESENT_POSITION = 56,  // 0x38 (2 bytes, BIG-endian on SCS)
     REG_PRESENT_LOAD = 60       // 0x3C (2 bytes BE); 62 = voltage, 63 = temperature
   };

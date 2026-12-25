@@ -77,6 +77,7 @@ private:
     uint8_t id = 0;
     double offset_ticks = FeetechBus::CENTER_TICKS;  // tick at 0 rad (SCS15: 512)
     double direction = 1.0;                           // +1 or -1
+    uint16_t goal_speed = 0;                          // regs 46-47 at activate; 0 = full speed
     // SCS15: 1024 counts over ~300 deg -> counts per radian.
     double ticks_per_rad =
       FeetechBus::POSITION_FULLSCALE /
