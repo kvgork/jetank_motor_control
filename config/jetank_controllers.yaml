@@ -67,7 +67,7 @@ arm_controller:
         trajectory: 0.1   # rad tolerance during trajectory
         goal: 0.05        # rad tolerance at goal
       S2_joint:
-        trajectory: 0.1
+        trajectory: 0.3   # lifts against gravity: lagged 0.106 rad on the real arm (2026-12-27)
         goal: 0.05
       S3_joint:
         trajectory: 0.1
